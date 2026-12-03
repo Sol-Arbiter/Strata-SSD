@@ -733,6 +733,7 @@ struct Options {
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
     /// (the GGUF shards when the pack has no experts.bin).  0 = the whole complement (--resident-experts).
     uint64_t resident_budget = 0;
+    double hot_ram_gib = 0.0;   ///< opt-in bodhi37 bounded hybrid RAM tier
     /// R4: slots of VRAM-resident experts.  **0 = off, and off is the default.**
     /// **THE COMMENT THAT USED TO BE HERE WAS FALSE AND ROUND 328 MEASURED IT.**  It said "the cache has no
     /// consumer yet - `moe_hit_grouped_s2` does not exist - so switching it on costs the fill traffic and
@@ -1280,6 +1281,8 @@ void usage() {
                  "                       at start (about a second) and the faster one is taken\n"
                  "  --coupled-draft      enable coupled draft sampling for MTP drafter under sampling (STRATA_SPEC_COUPLED)\n"
                  "  --no-coupled-draft   disable coupled draft sampling (propose argmax drafts)\n"
+                 "  --hot-ram-gib F      Linux opt-in bounded hot RAM tier with the fork reader ring; 0 = off.\n"
+                 "                       Needs --mmap-experts and --expert-profile; see local-maintenance.\n"
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
@@ -3713,6 +3716,10 @@ int main(int argc, char** argv) {
         else if (a == "--expert-profile-save-every")
             o.expert_profile_save_min = std::atof(next("--expert-profile-save-every"));
         else if (a == "--gpu-stages") o.gpu_stages = true;
+        else if (a == "--hot-ram-gib") {
+            o.hot_ram_gib = std::atof(next("--hot-ram-gib"));
+            if (!(o.hot_ram_gib >= 0.0) || !std::isfinite(o.hot_ram_gib)) return 2;
+        }
         else if (a == "--mmap-experts") o.mmap_experts = true;
         else if (a == "--shared-expert-arena") o.shared_expert_arena = next("--shared-expert-arena");
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
@@ -4619,6 +4626,10 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    if (o.hot_ram_gib > 0.0 && !native_pack) {
+        std::fprintf(stderr, "strata generate: --hot-ram-gib needs a native expert pack\n");
+        return 2;
+    }
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -7400,6 +7411,7 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::ArenaExpertSource arena_src;
+    arena_src.set_file_backing(o.hot_ram_gib > 0.0 && o.mmap_experts && native_pack);
     strata::core::ExpertSource* srcp = nullptr;
     // #4846 (owner 11-01): the arena first, and when the RAM is still short after the wait and the give-back, the --mmap-experts source
     // for this run (o.mmap_experts is set here, before anything below sizes the experts' tier from it; nothing was sized for the arena
@@ -7425,7 +7437,7 @@ int main(int argc, char** argv) {
     }();
     for (bool again = true; again;) {
     again = false;
-    if (o.mmap_experts) {
+    if (o.mmap_experts && o.hot_ram_gib <= 0.0) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
@@ -7655,7 +7667,7 @@ int main(int argc, char** argv) {
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
         strata::core::pin_sim_report("after the expert arena");
         strata::core::pin_reserve_release_soft();
-        if (!arena_ok && arena_src.ram_short()) {
+        if (!arena_ok && arena_src.ram_short() && o.hot_ram_gib <= 0.0) {
             // one plain line, one next step; the numbers are in err
             std::fprintf(stderr, "strata generate: not enough RAM for the expert arena (%s): this run reads the experts from the "
                                  "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "

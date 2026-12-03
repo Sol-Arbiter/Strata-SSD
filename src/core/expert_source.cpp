@@ -5871,7 +5871,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     ram_warning_.clear();
     ram_short_ = false;
     // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
-    if (detail::HostMemory hm; shared_arena_file.empty() && detail::host_available_memory(hm)) {
+    // The bounded native tier below maps a file; it does not commit the whole arena to RAM.
+    // Its locked allocation is sized separately by pin_hot, so price only ordinary full-arena loads here.
+    if (detail::HostMemory hm; !(from_gguf && file_backing_) && shared_arena_file.empty() && detail::host_available_memory(hm)) {
         // --ram-keep-gib W: the arena is chosen only if W GiB stay free after it, so its need here is the arena plus W
         const uint64_t need = arena_need_with_keep(want + (uint64_t) blob, ram_keep_bytes);
         // under a hard limit the arena also needs the headroom (the engine's own memory comes on top of it, and the arena is never given back)
@@ -5982,6 +5984,91 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
     }
     bounds.push_back(want);
+    padded_ = false;
+    pad_ = PadMap{};
+    // Small-RAM machines: a native pack's experts (tens of GiB) as a file-backed mmap arena.  The first run
+    // materializes `<pack_dir>/experts-native.bin` from the GGUF shards; later runs page in lazily and the
+    // kernel page cache holds whatever fits - the same contract as FileExpertSource's mmap of experts.bin,
+    // for a pack whose blobs are not the canonical Q2_0 size.
+    if (from_gguf && file_backing_) {
+#if defined(_WIN32)
+        err = "ArenaExpertSource: file-backed native experts need the POSIX mmap path";
+        return false;
+#else
+        const std::string fb = pack_dir + "/experts-native.bin";
+        const uint64_t cap = want + (uint64_t) blob;
+        bool preexisting = false;
+        {
+            std::ifstream f(fb, std::ios::binary | std::ios::ate);
+            // a run killed mid-materialization leaves the full-size but INCOMPLETE file (ftruncate up front),
+            // so trust it only with the completion marker written after the load finished
+            if (f) {
+                std::ifstream done(fb + ".done");
+                preexisting = ((uint64_t) f.tellg() == cap) && done.good();
+            }
+        }
+        file_fd_ = ::open(fb.c_str(), O_RDWR | O_CREAT, 0644);
+        if (file_fd_ < 0) { err = "ArenaExpertSource: cannot open " + fb; return false; }
+        // R13: the O_DIRECT twin fd.  If the filesystem refuses O_DIRECT (or STRATA_NO_ODIRECT=1), every
+        // read site falls back to the buffered pread path unchanged.
+        direct_ok_ = (std::getenv("STRATA_NO_ODIRECT") == nullptr);
+        if (direct_ok_) {
+            direct_fd_ = ::open(fb.c_str(), O_RDONLY | O_DIRECT);
+            if (direct_fd_ < 0) { direct_ok_ = false; }
+            else {
+                // R20: learn the alignment this file truly needs instead of assuming 4096.
+                struct stat sb;
+                const uint64_t fb_bytes = (::fstat(direct_fd_, &sb) == 0 && sb.st_size > 0)
+                                              ? (uint64_t) sb.st_size : file_map_bytes_;
+                direct_align_ = probe_direct_alignment(direct_fd_, fb_bytes);
+            }
+        } else {
+            direct_fd_ = -1;
+        }
+        if (!preexisting && ::ftruncate(file_fd_, (off_t) cap) != 0) {
+            ::close(file_fd_); file_fd_ = -1;
+            err = "ArenaExpertSource: cannot size " + fb;
+            return false;
+        }
+        void* m = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, file_fd_, 0);
+        if (m == MAP_FAILED) {
+            ::close(file_fd_); file_fd_ = -1;
+            err = "ArenaExpertSource: mmap of " + fb + " failed (" + std::to_string(cap) + " B)";
+            return false;
+        }
+        file_map_ = m;
+        file_map_bytes_ = cap;
+        base_ = (const uint8_t*) m;
+        arena_ = nullptr;
+        pinned_bytes_ = 0;
+        slice_bytes_ = 0;
+        dev_slice_.clear();
+        note_ = "file-backed mmap " + fb +
+                (preexisting ? " (pre-existing; lazy page-in)" : " (materializing from the GGUF shards)") +
+                (direct_ok_ ? "; O_DIRECT expert reads ON" : "; O_DIRECT expert reads off");
+        LoadStats st;
+        if (preexisting) {
+            st.bytes = want;
+            st.layers = (uint64_t) n_layers;
+        } else {
+            st = load_experts_gguf(gguf_, (uint8_t*) m, lay, threads);
+        }
+        if (st.bytes != want) {
+            close();
+            err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
+            return false;
+        }
+        blobs_ = n_layers * n_expert;
+        n_expert_ = n_expert;
+        reads_ = 0;
+        gib_per_s_ = st.gib_per_second();
+        if (!preexisting) {
+            std::ofstream m(fb + ".done");
+            m << "ok";
+        }
+        return true;
+#endif
+    }
     // Pin by need: the arena gets a page-aligned blob STRIDE (blob rounded up to 4 KiB, ~+0.15 %), so every blob starts
     // on a page and any set of blobs can be registered exactly (a canonical blob is 337.5 pages: packed, an isolated
     // blob could never be registered without its neighbours' bytes).  Not with the mapped arena file (STRATA_ARENA_MMAP
@@ -6236,6 +6323,64 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    if (la_started_) {
+        { std::lock_guard<std::mutex> lk(la_mu_); la_stop_ = true; }
+        la_cv_.notify_all();
+        la_io_cv_.notify_all();
+        for (auto& t : la_threads_) t.join();
+        la_threads_.clear();
+        la_started_ = false;
+        la_stop_ = false;
+    }
+    if (pf_started_) {
+        pf_stop_.store(true, std::memory_order_release);
+        pf_epoch_.fetch_add(1, std::memory_order_release);
+        for (auto& t : pf_workers_) t.join();
+        pf_workers_.clear();
+        pf_started_ = false;
+        pf_stop_.store(false, std::memory_order_release);
+    }
+    ring_.clear();
+    ring_of_.clear();
+    ring_layer_ = -1;
+    if (hot_arena_ != nullptr) {
+#if !defined(_WIN32)
+        if (hot_locked_ && hot_cap_ > 0) ::munlock(hot_arena_, (size_t) hot_cap_);
+        ::munmap(hot_arena_, (size_t) hot_cap_);
+#endif
+        hot_arena_ = nullptr;
+        hot_cap_ = hot_used_ = 0;
+        hot_count_ = 0;
+        hot_locked_ = false;
+        hot_slot_.clear();
+        dc_slot_bytes_ = 0;
+        dc_slots_ = 0;
+        dc_head_ = dc_tail_ = -1;
+        dc_prev_.clear(); dc_next_.clear(); dc_idx_.clear(); dc_epoch_.clear();
+        dc_free_.clear(); dc_admit_list_.clear();
+        dc_off_.clear(); dc_cls_.clear(); dc_cls_of_layer_.clear(); dc_freec_.clear();
+        dc_admits_ = dc_evicts_ = dc_fallbacks_ = 0;
+    }
+    if (file_map_ != nullptr) {
+#if !defined(_WIN32)
+        if (file_map_bytes_ > 0) ::munmap(file_map_, file_map_bytes_);
+#endif
+        file_map_ = nullptr;
+        file_map_bytes_ = 0;
+    }
+    if (file_fd_ >= 0) {
+#if !defined(_WIN32)
+        ::close(file_fd_);
+#endif
+        file_fd_ = -1;
+    }
+    if (direct_fd_ >= 0) {
+#if !defined(_WIN32)
+        ::close(direct_fd_);
+#endif
+        direct_fd_ = -1;
+        direct_ok_ = false;
+    }
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif
@@ -6323,6 +6468,448 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
     return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+}
+
+// ================================ THE PINNED HOT TIER (small-RAM machines) ================================
+//
+// See the header.  Two things make this pay rather than duplicate the mapping:
+//
+//   * the tier is ANONYMOUS and `mlock`ed, so it is not a reclaim candidate.  The header above says the mapped
+//     arena loses exactly that property ("file-backed pages are the ones the OS drops from the standby list"),
+//     and measured 42.8 GB/s reading anonymous memory against ~19 GB/s through the mapping;
+//   * each blob is copied with ONE whole-blob read out of the mapping.  A 2.6 MB blob touched a 4 KiB page at a
+//     time costs ~340 us per fault on this class of drive (~45x the drive's own 3.8 ms for the whole blob).
+//
+// The order is the PROFILE's, so the tier holds the highest-frequency blobs first and what still misses is the
+// tail of the distribution.  After each range is copied its file pages are released with POSIX_FADV_DONTNEED:
+// they will never be read from the file again (this tier serves them), and on a 30 GiB box the 10-14 GiB that
+// frees is what lets the COLD expert set stay cached for prefill's full pass over it.
+void ArenaExpertSource::pin_hot(const std::vector<std::pair<int32_t, int32_t>>& ranked, uint64_t bytes) {
+    if (base_ == nullptr || file_map_ == nullptr || bytes == 0 || ranked.empty() || blobs_ <= 0 || hot_arena_ != nullptr)
+        return;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (lay.n_expert <= 0 || lay.n_layers <= 0) return;
+    // R8: the tier is dynamic (LRU with profile-seeded contents) unless the A/B arm asks for the static form.
+    dynamic_tier_ = (std::getenv("STRATA_STATIC_TIER") == nullptr);
+#if !defined(_WIN32)
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB (21 << 26)
+#endif
+    // R7: **MADV_HUGEPAGE, AND READING STRAIGHT INTO THE TIER.**  Two changes from the R5 form, both measured
+    // on the reason the tier exists:
+    //
+    //   * TLB.  The whole point of this tier is that a decode step walks ~460 two-megabyte blobs at random.
+    //     Through 4 KiB pages that is ~550,000 TLB entries of working set per window; through 2 MiB pages it is
+    //     ~460.  `MAP_HUGETLB` cannot be used - this box has 0 reserved hugepages and reserving GiB of them
+    //     would fight the kernel for the same RAM - but THP is `always` here with `defer+madvise` defrag, so
+    //     `MADV_HUGEPAGE` on the anonymous range is what actually gets the 2 MiB pages.  The mapping is sized
+    //     UP to a 2 MiB multiple and the blob starts are 256-byte aligned, so no blob straddles a boundary
+    //     that matters.
+    //   * I/O.  The R5 form memcpy'd out of the file MAPPING, so filling a 12-20 GiB tier faulted 4 KiB at a
+    //     time and left 12-20 GiB of useless page cache behind.  It now `pread`s whole blobs into the tier
+    //     directly: one syscall per blob at the drive's own rate, and nothing is left in the page cache for
+    //     the kernel to evict the hot set in favour of.
+    //
+    // R8: the arena is carved into FIXED SLOTS of the largest blob (4 KiB-rounded).  Blob sizes are uniform
+    // across this pack's layers to ~1% (measured: 5,318 disk blobs / 11.57 GB = 2.176 MB average against a
+    // 2.18 MB max), so the per-slot waste is negligible, and fixed slots make admission, eviction and the LRU
+    // O(1) array walks - no allocator, no fragmentation, and a freed slot holds any layer's next blob.
+    const uint64_t slot = ((uint64_t) lay.max_blob + 4095u) / 4096u * 4096u;
+    const uint64_t cap = bytes / slot * slot;
+    if (cap == 0) { note_ += "; hot tier skipped (bytes below one slot)"; return; }
+    void* m = ::mmap(nullptr, (size_t) cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) {
+        note_ += "; hot tier NOT allocated (mmap of " + std::to_string(cap) + " B failed)";
+        return;
+    }
+    hot_arena_ = (uint8_t*) m;
+    hot_cap_ = cap;
+    const bool huge = (::madvise(m, (size_t) cap, MADV_HUGEPAGE) == 0);
+    dc_init((int64_t) slot);
+    hot_slot_.assign((size_t) blobs_, -1);
+    // R27: **PACK THE STATIC TIER BY ACTUAL BLOB SIZE.**  The fixed-slot comment above was measured on the
+    // IQ3_XXS pack; this IQ3_S pack's blobs run 1.51-2.66 MB (mean 2.05), so 2.66 MB slots wasted ~23% of the
+    // tier.  A static tier never admits or evicts, so blobs can sit back to back (4 KiB aligned for O_DIRECT).
+    packed_ = !dynamic_tier_ && std::getenv("STRATA_NO_PACK") == nullptr;
+    uint64_t pack_off = 0;
+    // X3: HYBRID TIER - the packed static tier takes the profile minus `STRATA_LRU_GIB`, and that much becomes
+    // fixed LRU slots after it.  The decode ring reads every miss straight into an LRU slot (zero-copy admit), so
+    // a blob missed in one window is a RAM hit in the next ones: measured offline (hill/sim.py, held-out prompts)
+    // a 2 GiB LRU halves the misses per token that the static profile alone leaves.
+    uint64_t lru_bytes = 0, cap_static = cap;
+    if (packed_) {
+        const char* lg = std::getenv("STRATA_LRU_GIB");
+        if (lg != nullptr && std::atof(lg) > 0.0) {
+            lru_bytes = (uint64_t) (std::atof(lg) * 1073741824.0) / slot * slot;
+            if (lru_bytes + slot >= cap) lru_bytes = 0;
+            cap_static = cap - lru_bytes - slot;   // one slot of slack for the slot-alignment of lru_base_
+        }
+    }
+    // the CUDA registration is per ~2 GiB SLICE (see R9b below); a DMA / mapped read must never span two
+    // registrations, so a packed blob that would cross a slice boundary starts at the next slice instead
+    uint64_t pack_slice = 0;
+    if (packed_) {
+        hot_slice_slots_ = (dc_slots_ + 11) / 12;
+        pack_slice = (uint64_t) hot_slice_slots_ * dc_slot_bytes_;
+    }
+    for (const auto& pr : ranked) {
+        if (!packed_ && hot_count_ >= dc_slots_) break;   // the arena is full of whole slots
+        const int32_t l = pr.first, e = pr.second;
+        if (l < 0 || e < 0 || l >= lay.n_layers || e >= lay.n_expert) continue;
+        const int64_t idx = (int64_t) l * n_expert_ + (int64_t) e;
+        if (idx < 0 || idx >= blobs_ || hot_slot_[(size_t) idx] >= 0) continue;
+        const uint64_t len = lay.blob_bytes(l);
+        const uint64_t off = lay.blob_offset(l, e);
+        if (len == 0 || off + len > file_map_bytes_ || len > dc_slot_bytes_) break;
+        const uint64_t plen = (len + 4095u) & ~(uint64_t) 4095u;
+        if (packed_ && pack_slice > 0 && pack_off / pack_slice != (pack_off + plen - 1) / pack_slice)
+            pack_off = (pack_off / pack_slice + 1) * pack_slice;
+        if (packed_ && pack_off + plen > cap_static) break;
+        uint8_t* dst = packed_ ? hot_arena_ + pack_off : hot_arena_ + (uint64_t) hot_count_ * dc_slot_bytes_;
+        bool ok = false;
+        bool used_direct = false;
+        if (file_fd_ >= 0) {
+            // R13: O_DIRECT first; the buffered fill (with its DONTNEED page-cache drop) is the fallback.
+            used_direct = direct_read_span(off, len, dst);
+            ok = used_direct;
+            if (!ok) {
+                uint64_t done = 0;
+                ok = true;
+                while (done < len) {
+                    const ssize_t r = ::pread(file_fd_, dst + done, (size_t) (len - done), (off_t) (off + done));
+                    if (r <= 0) { ok = false; break; }
+                    done += (uint64_t) r;
+                }
+            }
+        } else {
+            std::memcpy(dst, base_ + off, (size_t) len);
+            ok = true;
+        }
+        if (!ok) break;
+        if (packed_) {
+            hot_slot_[(size_t) idx] = (int64_t) pack_off;
+            pack_off += plen;
+            ++hot_count_;
+            continue;
+        }
+        // R8: rank order IS the initial LRU order - rank 0 at the head (evicted last), the rank cutoff at
+        // the tail, so a domain shift evicts the coldest profile blobs first.
+        const int32_t s = (int32_t) hot_count_;
+        dc_idx_[(size_t) s] = (int32_t) idx;
+        dc_epoch_[(size_t) s] = 0;
+        // R8.1: the profile seeds the frequency dimension too.  64 halves to ~1 after six untouched windows,
+        // so on a genuinely different domain the cold profile blobs DO yield - but a one-shot miss flood
+        // (count 1) can never flush them within a single request.
+        dc_count_[(size_t) s] = 64;
+        dc_prev_[(size_t) s] = dc_tail_;
+        dc_next_[(size_t) s] = -1;
+        if (dc_tail_ >= 0) dc_next_[(size_t) dc_tail_] = s; else dc_head_ = s;
+        dc_tail_ = s;
+        hot_slot_[(size_t) idx] = (int64_t) ((uint64_t) s * dc_slot_bytes_);
+        ++hot_count_;
+        // **AND GIVE THE FILE PAGES BACK.**  A `pread` of a blob leaves that blob in the page cache, so filling
+        // a 20 GiB tier would otherwise leave 20 GiB of page cache behind - for pages this tier now serves from
+        // anonymous memory and will never read from the file again.  On a 30 GiB box that page cache is the
+        // difference between a hot tier that can be grown and one that cannot.  (R13: the O_DIRECT fill leaves
+        // no cache copy, so the fadvise only runs on the buffered fallback.)
+        if (file_fd_ >= 0 && !used_direct) ::posix_fadvise(file_fd_, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED);
+    }
+    if (!packed_)
+        for (int64_t s = hot_count_; s < dc_slots_; ++s) dc_free_.push_back((int32_t) s);
+    if (hot_count_ == 0) {
+        ::munmap(hot_arena_, (size_t) hot_cap_);
+        hot_arena_ = nullptr; hot_cap_ = 0; hot_slot_.clear();
+        note_ += "; hot tier empty";
+        return;
+    }
+    hot_used_ = packed_ ? pack_off : (uint64_t) hot_count_ * dc_slot_bytes_;
+    int64_t lru_slots = 0;
+    if (packed_ && lru_bytes > 0) {
+        lru_base_ = (pack_off + slot - 1) / slot * slot;
+        lru_slots = (int64_t) (lru_bytes / slot);
+        hot_used_ = lru_base_ + (uint64_t) lru_slots * slot;
+        dc_prev_.assign((size_t) lru_slots, -1);
+        dc_next_.assign((size_t) lru_slots, -1);
+        dc_idx_.assign((size_t) lru_slots, -1);
+        dc_epoch_.assign((size_t) lru_slots, 0);
+        dc_count_.assign((size_t) lru_slots, 0);
+        dc_free_.clear();
+        for (int64_t q = lru_slots - 1; q >= 0; --q) dc_free_.push_back((int32_t) q);
+        dc_head_ = dc_tail_ = -1;
+        // H1: exact-size slots, one pool per blob-size class, equal slot count per layer (offline: matches a
+        // traffic-weighted split, and needs no data).  Slots never straddle a CUDA registration slice.
+        if (std::getenv("STRATA_LRU_EXACT") != nullptr) {
+            std::vector<uint64_t> plen((size_t) lay.n_layers), sizes;
+            for (int64_t l = 0; l < lay.n_layers; ++l) {
+                plen[(size_t) l] = ((uint64_t) lay.blob_bytes(l) + 4095u) & ~(uint64_t) 4095u;
+                if (std::find(sizes.begin(), sizes.end(), plen[(size_t) l]) == sizes.end()) sizes.push_back(plen[(size_t) l]);
+            }
+            uint64_t sum = 0;
+            for (const uint64_t p : plen) sum += p;
+            const uint64_t region = cap - lru_base_;
+            const uint64_t slack = pack_slice > 0 ? (region / pack_slice + 2) * slot : slot;
+            const int64_t per_layer = region > slack && sum > 0 ? (int64_t) ((region - slack) / sum) : 0;
+            dc_cls_of_layer_.assign((size_t) lay.n_layers, 0);
+            for (int64_t l = 0; l < lay.n_layers; ++l)
+                dc_cls_of_layer_[(size_t) l] = (uint8_t) (std::find(sizes.begin(), sizes.end(), plen[(size_t) l]) - sizes.begin());
+            dc_freec_.assign(sizes.size(), {});
+            dc_off_.clear(); dc_cls_.clear();
+            uint64_t at = lru_base_;
+            for (int64_t j = 0; j < per_layer; ++j) {
+                for (int64_t l = 0; l < lay.n_layers; ++l) {
+                    const uint64_t p = plen[(size_t) l];
+                    if (pack_slice > 0 && at / pack_slice != (at + p - 1) / pack_slice) at = (at / pack_slice + 1) * pack_slice;
+                    if (at + p > cap) break;
+                    dc_off_.push_back(at);
+                    dc_cls_.push_back(dc_cls_of_layer_[(size_t) l]);
+                    at += p;
+                }
+            }
+            lru_slots = (int64_t) dc_off_.size();
+            hot_used_ = at;
+            dc_prev_.assign((size_t) lru_slots, -1);
+            dc_next_.assign((size_t) lru_slots, -1);
+            dc_idx_.assign((size_t) lru_slots, -1);
+            dc_epoch_.assign((size_t) lru_slots, 0);
+            dc_count_.assign((size_t) lru_slots, 0);
+            dc_free_.clear();
+            for (int64_t q = lru_slots - 1; q >= 0; --q) dc_freec_[dc_cls_[(size_t) q]].push_back((int32_t) q);
+            // H2: SEED the LRU with the profile's next-ranked blobs (count 0: the first real traffic evicts them
+            // before anything it has re-used), so a mostly-LRU tier does not start cold.
+            if (std::getenv("STRATA_LRU_NOSEED") == nullptr && file_fd_ >= 0) {
+                int64_t seeded = 0;
+                for (const auto& pr : ranked) {
+                    const int32_t l = pr.first, e = pr.second;
+                    if (l < 0 || e < 0 || l >= lay.n_layers || e >= lay.n_expert) continue;
+                    const int64_t idx = (int64_t) l * n_expert_ + (int64_t) e;
+                    if (hot_slot_[(size_t) idx] >= 0) continue;
+                    auto& fr = dc_freec_[dc_cls_of_layer_[(size_t) l]];
+                    if (fr.empty()) continue;
+                    const int32_t s = fr.back();
+                    const uint64_t len = lay.blob_bytes(l), off = lay.blob_offset(l, e);
+                    if (!direct_read_span(off, len, hot_arena_ + dc_off_[(size_t) s])) break;
+                    fr.pop_back();
+                    dc_idx_[(size_t) s] = (int32_t) idx;
+                    dc_epoch_[(size_t) s] = 0;
+                    dc_count_[(size_t) s] = 0;
+                    // rank order: earlier (hotter) seeds nearer the head
+                    dc_prev_[(size_t) s] = dc_tail_;
+                    dc_next_[(size_t) s] = -1;
+                    if (dc_tail_ >= 0) dc_next_[(size_t) dc_tail_] = s; else dc_head_ = s;
+                    dc_tail_ = s;
+                    hot_slot_[(size_t) idx] = (int64_t) dc_off_[(size_t) s];
+                    ++seeded;
+                }
+                std::fprintf(stderr, "strata: H2 seeded %lld LRU slots from the profile\n", (long long) seeded);
+            }
+            std::fprintf(stderr, "strata: H1 exact LRU: %lld slots in %zu size classes (%lld per layer), %.2f GiB\n",
+                         (long long) lru_slots, sizes.size(), (long long) per_layer,
+                         (double) (at - lru_base_) / 1073741824.0);
+        }
+    }
+    // R8: lock AFTER the fill (the R7 order this kernel accepts).  Locking the untouched mapping BEFORE
+    // filling fails with ENOMEM here (22 GiB of THP prefault under fragmentation) and the failure mode is
+    // catastrophic: the tier runs reclaimable and the kernel evicts hot-tier pages mid-generation.  mlock()
+    // sets VM_LOCKED on the whole VMA, so pages faulted LATER by an LRU admission inside the range are
+    // locked too - admissions need nothing extra.
+    hot_locked_ = (::mlock(hot_arena_, (size_t) hot_cap_) == 0);
+    if (!dynamic_tier_ && hot_used_ < hot_cap_) {   // static A/B: the free tail has no future, give it back
+        ::munmap(hot_arena_ + hot_used_, (size_t) (hot_cap_ - hot_used_));
+        hot_cap_ = hot_used_;
+        dc_slots_ = packed_ ? (int64_t) ((hot_used_ + dc_slot_bytes_ - 1) / dc_slot_bytes_) : (int64_t) hot_count_;
+    }
+    if (!dynamic_tier_) hot_locked_ = (::mlock(hot_arena_, (size_t) hot_used_) == 0);
+    // ---- R9b: REGISTER THE TIER WITH CUDA so the GPU's PCIe expert path can read it.
+    //
+    // With `--mmap-experts` the arena is a plain file mmap: `pinned_bytes_` is 0, `dev_slice_` empty, so the
+    // verify plan builder's `pinned()`/`device_alias()` gates were permanently closed and EVERY routed expert
+    // was computed on the CPU pool - measured ~330 ms of serial pool work per verify window on this box, which
+    // is the decode wall all by itself.  The tier is anonymous, mlocked and 2 MiB-page-backed - exactly what
+    // `cudaHostRegister` wants - and tier-resident blobs are 97%+ of routed traffic, so registering it turns
+    // `fetch_dma` (default --pcie-mode auto -> DMA for native packs, --pcie-frac 0.55) back on: the copy
+    // engine moves the layer's PCIe share into VRAM staging beside the CPU's own work and the grouped kernel
+    // computes it on the GPU.
+    //
+    // R22: **REGISTER IN SLICES, NOT ONE WHOLE RANGE.**  Registering pins the pages (unswappable), which is
+    // exactly the over-subscription that kills a long-horizon box at deep context (the 24 GiB tier + KV pools
+    // + desktop left no headroom: zram collapse, then cublasCreate died inside the driver - 2026-10-04/05
+    // twice).  Slices of whole slots (12 per 24 GiB tier, ~2 GiB) get their own registration so the pressure
+    // governor (`shed_pressure`) can UNREGISTER the cold-end slices first, drop their pages and put their
+    // slots back on the free list: the tier SHRINKS under pressure and refills when it passes, instead of
+    // being pinned until the OOM. Each slice also exposes its own device alias for upstream's newer
+    // Auto GPU copy kernel; a blob's padding prevents crossing registration boundaries.
+    if (hot_locked_ && hot_arena_ != nullptr && hot_cap_ > 0 && file_map_ != nullptr) {
+        auto reg = [&](uint8_t* p, uint64_t n) {
+            return cudaHostRegister(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        };
+        const int64_t ideal_slices = 12;
+        if (!packed_) hot_slice_slots_ = (dc_slots_ + ideal_slices - 1) / ideal_slices;   // whole slots per ~2 GiB slice
+        const int64_t nslice = (dc_slots_ + hot_slice_slots_ - 1) / hot_slice_slots_;
+        hot_reg_ = std::vector<std::atomic<bool>>((size_t) nslice);   // each slice's flag starts false
+        hot_dev_ok_ = false;
+        hot_dev_slice_.assign((size_t) nslice, nullptr);
+        for (int64_t i = 0; i < nslice; ++i) {
+            const int64_t s0 = i * hot_slice_slots_;
+            const uint64_t off = (uint64_t) s0 * dc_slot_bytes_;
+            const uint64_t n = std::min((uint64_t) hot_slice_slots_ * dc_slot_bytes_, hot_cap_ - off);
+            if (reg(hot_arena_ + off, n) == cudaSuccess) {
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, hot_arena_ + off, 0) == cudaSuccess) {
+                    hot_dev_slice_[(size_t) i] = (const uint8_t*) alias;
+                    hot_dev_ok_ = true;
+                } else {
+                    (void) cudaGetLastError();   // CPU fallback when the driver cannot expose an alias
+                }
+                hot_reg_[(size_t) i].store(true, std::memory_order_relaxed);
+            } else {
+                (void) cudaGetLastError();   // a slice that cannot register loses DMA for its blobs only:
+                                             // pinned() gates per slice, and the pool computes them instead
+            }
+        }
+    }
+#endif
+    if (packed_) dc_slots_ = lru_slots;   // R27: packed = no slots; X3: except the hybrid's LRU slots
+    char buf[420];
+    std::snprintf(buf, sizeof buf,
+                  "; hot tier %.2f GiB in %lld blobs from the profile%s%s (THP %s, slot %.2f MiB, %lld slots, %lld free)",
+                  (double) hot_used_ / 1073741824.0, (long long) hot_count_,
+                  hot_locked_ ? " (mlocked)" : " (mlock FAILED - reclaimable)",
+                  dynamic_tier_ ? ", LRU adaptive" : ", static", huge ? "on" : "off",
+                  (double) dc_slot_bytes_ / 1048576.0, (long long) dc_slots_,
+                  (long long) dc_free_.size());
+    note_ += buf;
+    if (file_map_ != nullptr)
+        note_ += hot_dev_ok_ ? "; tier cudaHostRegistered sliced+device-aliases (GPU PCIe DMA/kernel paths ON)"
+                             : "; tier NOT registered (GPU PCIe expert path off)";
+}
+
+// ---- R8: the adaptive LRU tier ---------------------------------------------------------------------------
+
+// R22: THE PRESSURE GOVERNOR'S SHED.  See the header.  Called from the serve loop's line handler between
+// requests, so no decode window is active and no reads are in flight; the epoch guard still refuses a slice
+// whose slots were touched or admitted this window (a late commit or a stray caller would otherwise see
+// zero-fill memory where its bytes used to be).
+//
+// R22b AUDIT: the shed order is SCORE-BASED, not positional.  The "arena END = the coldest" assumption only
+// holds for a FRESH tier: the decode-side LRU (dc_alloc runs from begin_layer even in the static tier)
+// recycles slot CONTENT over a long session, so the tail slices hold an arbitrary mix and a positional shed
+// could drop the session's actual working set - the exact speed cliff this feature was built to avoid.  Each
+// slice is scored by its slots' frequency counts plus a freshness bonus for anything touched this or the
+// previous window (decode patterns repeat windows: `win_repeat`), and the coldest scored slice is shed
+// first.  Ties break toward the arena's end (old profile placements).
+uint64_t ArenaExpertSource::shed_pressure(uint64_t bytes_to_free) {
+    if (lru_base_ > 0) return 0;   // X3: the hybrid tier is sized up front; slices mix packed and LRU bytes
+    if (packed_) return 0;
+    if (hot_arena_ == nullptr || hot_slot_.empty() || dc_slot_bytes_ == 0 || hot_slice_slots_ <= 0) return 0;
+    const int64_t nslice = (int64_t) hot_reg_.size();
+    if (nslice <= 1) return 0;                      // never shed the tier's single (hottest) slice
+    uint64_t freed = 0;
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    std::vector<int64_t> eligible_present;
+    eligible_present.clear();
+    // eligible = slices with a live registration whose slots are not part of this window's traffic
+    for (int64_t i = nslice - 1; i > 0; --i) {
+        if (!hot_reg_[(size_t) i].load(std::memory_order_relaxed)) continue;
+        const int64_t s0 = i * hot_slice_slots_;
+        bool safe = true;
+        for (int64_t s = s0; s < dc_slots_ && s < s0 + hot_slice_slots_; ++s) {
+            if (dc_idx_[(size_t) s] < 0) continue;
+            const uint32_t e = dc_epoch_[(size_t) s];
+            if (e == window_epoch_ || (e > 0 && e == window_epoch_ - 1)) { safe = false; break; }
+        }
+        if (safe) eligible_present.push_back(i);
+    }
+    while (freed < bytes_to_free && !eligible_present.empty()) {
+        // score every eligible slice: the sum of its slots' frequency credits (a 0-count slot counts 1 -
+        // never cheaper than a warm slot, since the profile placements under it have rank value), then pick
+        // the lowest score; ties break toward the higher index (the old profile tail).  Freshness is folded
+        // into eligibility above; nothing can move under dc_mu_ while we score, but the entry is re-checked
+        // by exactly the same read that built the eligibility list.
+        int64_t best_i = -1;
+        uint64_t best_score = ~0ull;
+        for (const int64_t i : eligible_present) {
+            const int64_t s0 = i * hot_slice_slots_;
+            uint64_t score = 0;
+            for (int64_t s = s0; s < dc_slots_ && s < s0 + hot_slice_slots_; ++s)
+                score += dc_count_[(size_t) s] ? (uint64_t) dc_count_[(size_t) s] : 1ull;
+            if (score < best_score || (score == best_score && i > best_i)) { best_score = score; best_i = i; }
+        }
+        if (best_i < 0) break;
+        {
+            const int64_t s0 = best_i * hot_slice_slots_;
+            const uint64_t off = (uint64_t) s0 * dc_slot_bytes_;
+            const uint64_t n = std::min((uint64_t) hot_slice_slots_ * dc_slot_bytes_, hot_cap_ - off);
+            if (n == 0) break;
+            cudaHostUnregister(hot_arena_ + off);            // the pointer must match the registration's own
+            (void) cudaGetLastError();
+            ::munlock(hot_arena_ + off, (size_t) n);        // the whole-arena mlock splits per range at munlock
+            (void) ::madvise(hot_arena_ + off, (size_t) n, MADV_DONTNEED);   // drop the pages: the RAM is given back
+            hot_reg_[(size_t) best_i].store(false, std::memory_order_release);
+            for (int64_t s = s0; s < dc_slots_ && s < s0 + hot_slice_slots_; ++s) {
+                const int64_t vi = dc_idx_[(size_t) s];
+                if (vi < 0) continue;          // already free: pushing it again would double-allocate it
+                if (vi < (int64_t) hot_slot_.size()) {
+                    hot_slot_[(size_t) vi] = -1;
+                    dc_unlink((int32_t) s);
+                }
+                dc_idx_[(size_t) s] = -1;
+                dc_count_[(size_t) s] = 0;
+                dc_epoch_[(size_t) s] = 0;
+                dc_free_.push_back((int32_t) s);
+            }
+            hot_shed_ += n;
+            freed += n;
+        }
+        {   // drop the winner from the eligible list; unregistered slices cannot be re-scored
+            std::vector<int64_t> keep;
+            keep.reserve(eligible_present.size());
+            for (const int64_t i : eligible_present) if (i != best_i) keep.push_back(i);
+            eligible_present.swap(keep);
+        }
+    }
+    return freed;
+}
+
+// R22b: THE GOVERNOR'S REGROW.  See the header.  The server sends `REGROW <bytes>` only when ITS reading of
+// MemAvailable is comfortably above the floor (>= floor + 2.5 GiB), which together with this precheck
+// (MemAvailable >= slice + 1024 MiB) gives the regrow a double hysteresis: the tier can never regrow into
+// the pressure that made it shed.
+uint64_t ArenaExpertSource::regrow_pressure(uint64_t bytes) {
+    if (lru_base_ > 0) return 0;
+    if (packed_) return 0;
+    if (hot_arena_ == nullptr || hot_reg_.empty() || dc_slot_bytes_ == 0 || hot_slice_slots_ <= 0) return 0;
+    const int64_t nslice = (int64_t) hot_reg_.size();
+    int64_t target = -1;
+    for (int64_t i = nslice - 1; i > 0; --i) {      // the arena's END slices first: the LIFO free list pops the
+        if (!hot_reg_[(size_t) i].load(std::memory_order_relaxed)) { target = i; break; }   // high slots first
+    }
+    if (target < 0) return 0;                       // nothing is shed; no regrow needed
+    const int64_t s0 = target * hot_slice_slots_;
+    const uint64_t off = (uint64_t) s0 * dc_slot_bytes_;
+    const uint64_t n = std::min((uint64_t) hot_slice_slots_ * dc_slot_bytes_, hot_cap_ - off);
+    if (n == 0) return 0;
+    if (bytes > 0 && n > bytes) return 0;           // the caller budgets per call; one slice at a time
+    detail::HostMemory host_memory;
+    const uint64_t avail = detail::host_available_memory(host_memory) ? host_memory.available : 0;
+    if (avail < n + ((uint64_t) 1024 << 20)) return 0;   // the regrow faults the whole slice back at once
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    if (cudaHostRegister(hot_arena_ + off, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped)
+        != cudaSuccess) {
+        (void) cudaGetLastError();     // refuse the regrow rather than half-pinning: the next cycle retries
+        return 0;
+    }
+    void* alias = nullptr;
+    if (cudaHostGetDevicePointer(&alias, hot_arena_ + off, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaHostUnregister(hot_arena_ + off);
+        return 0;
+    }
+    hot_dev_slice_[(size_t) target] = (const uint8_t*) alias;
+    hot_dev_ok_ = true;
+    ::mlock(hot_arena_ + off, (size_t) n);             // VM_LOCKED splits per range, as it did at pin_hot
+    hot_reg_[(size_t) target].store(true, std::memory_order_release);
+    hot_shed_ = hot_shed_ > n ? hot_shed_ - n : 0;
+    return n;
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {

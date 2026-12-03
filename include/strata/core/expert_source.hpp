@@ -1366,6 +1366,40 @@ private:
     /// index of the registered range holding [off, off + len), or -1
     int64_t pin_range_of(uint64_t off, uint64_t len) const;
     std::string gguf_;
+    bool file_backing_ = false;
+    void* file_map_ = nullptr;       ///< the mmap of experts-native.bin (file_backing_ path)
+    uint64_t file_map_bytes_ = 0;
+    int file_fd_ = -1;
+    // R13: **O_DIRECT EXPERT READS.**  Every ring/staging/tier-fill read used to go through the page cache:
+    // the kernel allocated ~530 cache pages per 2.18 MB blob, copied disk->cache->user, and the reader then
+    // issued POSIX_FADV_DONTNEED to hand it all back (R8.2 measured ~39% of engine CPU inside kernel page
+    // management on that cycle).  A second O_RDONLY|O_DIRECT fd serves the same bytes straight into the
+    // destination buffer: no page-cache allocation, no DONTNEED, no double copy.  `file_fd_` stays for the
+    // mmap fallthrough and the (page-cache) WILLNEED prefetchers.  STRATA_NO_ODIRECT=1 is the A/B arm.
+    int direct_fd_ = -1;
+    bool direct_ok_ = false;
+    // R20: the alignment O_DIRECT actually enforces on THIS file, probed at open (512 on this NVMe/btrfs
+    // pair, not the 4096 the code used to assume).  Blob offsets are 1024-aligned, so with a 512 requirement
+    // every read lands directly in its destination and the 2.18 MB bounce memcpy disappears.
+    uint64_t direct_align_ = 4096;
+    uint8_t* hot_arena_ = nullptr;   ///< the anonymous pinned arena for the profile's hottest blobs
+    uint64_t hot_cap_ = 0, hot_used_ = 0;
+    int64_t hot_count_ = 0;
+    int64_t hot_hits_ = 0, hot_lookups_ = 0;
+    // ---- R22: the ELASTIC tier (the pressure governor).  `cudaHostRegister` pins pages (unswappable) and a
+    // tier whose whole 24 GiB is registered+mlocked is what an over-subscribed box dies on (2026-10-04/05:
+    // zram collapse, then cublasCreate).  Registration is in 2 GiB SLICES and `hot_reg_` tracks which slices
+    // still have a live registration; `shed_pressure` (called by the server's governor thread) picks whole
+    // slices from the arena's end (the coldest rank tail), unregisters + munlocks + drops their pages and
+    // puts their slots on the free list for the LRU admissions to refill when headroom returns.
+    std::vector<std::atomic<bool>> hot_reg_;    ///< per slice (~2 GiB = 12 slices per 24 GiB tier): the registration is live
+    uint64_t hot_slice_slots_ = 0;              ///< whole slots per slice, computed in pin_hot
+    uint64_t hot_shed_ = 0;                     ///< bytes handed back to the host so far
+    /// R7: inclusive source counters; see `BlobStats`.
+    BlobStats blob_stats_{};
+    bool hot_locked_ = false;
+    std::vector<int64_t> hot_slot_;  ///< per blob index: byte offset in hot_arena_, or -1 when not pinned
+    int64_t prefetched_ = 0;         ///< R5-prefetch: whole-blob WILLNEED submissions since startup
 };
 
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
