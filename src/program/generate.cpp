@@ -172,6 +172,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <functional>
 #include <future>
 #include <thread>
+#include <tuple>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -4115,6 +4116,20 @@ int main(int argc, char** argv) {
         return 2;
     }
     bool split_own_auto = false;   // #340: the split keeps own prompt buffers by its rule (not --no-prefill-borrow)
+    if (o.hot_ram_gib > 0.0 && o.adapt_every > 0 && o.adapt_swaps > 0 &&
+        !(std::getenv("STRATA_ADAPT3") && std::atoi(std::getenv("STRATA_ADAPT3")) != 0)) {
+        std::fprintf(stderr, "strata: bounded hot RAM adaptation needs STRATA_ADAPT3=1, or --adapt-every 0\n");
+        return 2;
+    }
+    if (o.hot_ram_gib > 0.0 && !o.serve) {
+        std::fprintf(stderr, "strata: this bounded hot RAM integration supports --serve only\n");
+        return 2;
+    }
+    if (o.hot_ram_gib > 0.0 && (!o.mmap_experts || o.expert_profile.empty() || o.resident_cpu_experts)) {
+        std::fprintf(stderr, "strata generate: --hot-ram-gib requires --mmap-experts and --expert-profile, "
+                             "without --resident-experts or --resident-budget-gib\n");
+        return 2;
+    }
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
@@ -10256,6 +10271,7 @@ int main(int argc, char** argv) {
         aa.serve = o.serve;
         aa.adaptive = o.adapt_every > 0 && o.adapt_swaps > 0;
         aa.arena = srcp == &arena_src;
+        aa.bounded_hot_ram = o.hot_ram_gib > 0.0;
         aa.multi_gpu = multi_gpu;
         aa.pipeline_windows = o.pipeline_windows >= 2;
         aa.batch = o.batch > 0;
@@ -12987,7 +13003,27 @@ int main(int argc, char** argv) {
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
+        const char* adapt3_env = std::getenv("STRATA_ADAPT3");
+        const bool tier_adapt3 = o.hot_ram_gib > 0.0 && srcp == &arena_src &&
+                                 o.adapt_every > 0 && o.adapt_swaps > 0 &&
+                                 adapt3_env != nullptr && std::atoi(adapt3_env) != 0;
+        if (tier_adapt3 && (multi_gpu || aov || o.adapt_async || o.pipeline_windows > 0)) {
+            std::fprintf(stderr, "strata: the hybrid RAM exchange requires blocking single-GPU adaptation\n");
+            return 2;
+        }
+        auto free_tier_scratch = [](uint8_t* memory) { if (memory != nullptr) (void) cudaFree(memory); };
+        std::unique_ptr<uint8_t, decltype(free_tier_scratch)> tier_scratch(nullptr, free_tier_scratch);
+        if (tier_adapt3) {
+            void* memory = nullptr;
+            if (cudaMalloc(&memory, (size_t) strata::kernels::cpu::expert_layout().max_blob) != cudaSuccess) return 1;
+            tier_scratch.reset((uint8_t*) memory);
+        }
         auto adapt = [&]() -> bool {
+            std::vector<std::tuple<int32_t, int32_t, int32_t>> tier_relabel;
+            const bool check_exchange = tier_adapt3 && std::getenv("STRATA_ADAPT3_CHECK") != nullptr;
+            std::vector<uint8_t> check_in, check_out;
+            uint8_t* check_ram = nullptr;
+            int32_t check_slot = -1;
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
@@ -12999,7 +13035,8 @@ int main(int argc, char** argv) {
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
+                                       (!tier_adapt3 || arena_src.ram_resident(l, e))) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -13076,6 +13113,35 @@ int main(int argc, char** argv) {
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
+                if (tier_adapt3) {
+                    uint8_t* ram = arena_src.ram_ptr(s.layer, s.in);
+                    const size_t bytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    if (gs != nullptr || slot < 0 || !fenced_slots.empty() || ram == nullptr ||
+                        arena_src.ram_resident(s.layer, s.out) || !tier_scratch) {
+                        std::fprintf(stderr, "strata: hybrid exchange cannot preserve disjoint RAM/GPU capacity\n");
+                        return false;
+                    }
+                    if (check_exchange && check_slot < 0) {
+                        check_in.assign(ram, ram + bytes);
+                        check_out.resize(bytes);
+                        if (cudaMemcpy(check_out.data(), xcache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                            return false;
+                        check_ram = ram;
+                        check_slot = slot;
+                    }
+                    // Three copies on one stream: the scratch blob is safe to reuse after the preceding
+                    // swap's D2H copy. No bigger verifier allocation or limit on the batch's swaps is needed.
+                    uint8_t* temporary = tier_scratch.get();
+                    if (cudaMemcpyAsync(temporary, xcache.device_slot(slot), bytes, cudaMemcpyDeviceToDevice, adapt_stream) != cudaSuccess ||
+                        cudaMemcpyAsync(xcache.device_slot(slot), ram, bytes, cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess ||
+                        cudaMemcpyAsync(ram, temporary, bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess)
+                        return false;
+                    tier_relabel.emplace_back(s.layer, s.in, s.out);
+                    main_live = true;
+                    host_res[out] = strata::core::kNotResident;
+                    pending.emplace_back((int32_t) in, slot);
+                    continue;
+                }
                 if (dma_mode != 0 && slot >= 0 && b != nullptr) {
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
@@ -13121,6 +13187,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: adaptive swap copy failed (batched): %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
+            }
+            if (!tier_relabel.empty()) {
+                if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) return false;
+                if (check_slot >= 0) {
+                    std::vector<uint8_t> gpu(check_in.size());
+                    if (cudaMemcpy(gpu.data(), xcache.device_slot(check_slot), gpu.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        gpu != check_in || std::memcmp(check_ram, check_out.data(), check_out.size()) != 0) {
+                        std::fprintf(stderr, "strata: hybrid exchange byte-integrity check FAILED\n");
+                        return false;
+                    }
+                    std::fprintf(stderr, "strata: ADAPT3 sampled payload integrity passed (%zu bytes, %zu swaps)\n",
+                                 check_in.size(), tier_relabel.size());
+                }
+                for (const auto& [layer, incoming, outgoing] : tier_relabel)
+                    arena_src.adapt_relabel(layer, incoming, outgoing);
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a

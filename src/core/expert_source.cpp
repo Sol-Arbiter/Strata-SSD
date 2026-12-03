@@ -8439,4 +8439,37 @@ void ArenaExpertSource::ex_wait_layer() {
 }  // namespace strata::core
 
 namespace strata::core {
+int32_t ArenaExpertSource::adapt_reserve(int64_t layer, int64_t expert, uint8_t** dst) {
+    if (dc_slots_ <= 0 || hot_slot_.empty() || layer < 0 || expert < 0 || expert >= n_expert_) return -1;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx >= blobs_) return -1;
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    if (hot_slot_[(size_t) idx] >= 0) return -2;
+    const int32_t s = dc_alloc_locked(idx);
+    if (s < 0) return -1;
+    *dst = hot_arena_ + slot_off(s);
+    return s;
+}
+
+void ArenaExpertSource::adapt_publish(int64_t layer, int64_t expert, int32_t s) {
+    const int64_t idx = layer * n_expert_ + expert;
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    if (s < 0 || s >= (int32_t) dc_slots_ || dc_idx_[(size_t) s] != (int32_t) idx) return;
+    hot_slot_[(size_t) idx] = (int64_t) slot_off(s);
+    dc_count_[(size_t) s] = 1;
+}
+}  // namespace strata::core
+
+namespace strata::core {
+bool ArenaExpertSource::adapt_relabel(int64_t layer, int64_t in, int64_t out) {
+    const int64_t a = layer * n_expert_ + in, b = layer * n_expert_ + out;
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    if (a < 0 || b < 0 || a >= blobs_ || b >= blobs_ || hot_slot_[(size_t) a] < 0 || hot_slot_[(size_t) b] >= 0) return false;
+    const int64_t off = hot_slot_[(size_t) a];
+    const int32_t s = slot_of_off(off);
+    if (s >= 0) dc_idx_[(size_t) s] = (int32_t) b;   // a static (profile) placement has no LRU slot: the offset moves alone
+    hot_slot_[(size_t) b] = off;
+    hot_slot_[(size_t) a] = -1;
+    return true;
+}
 }  // namespace strata::core
