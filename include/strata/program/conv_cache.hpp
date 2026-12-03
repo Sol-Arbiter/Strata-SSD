@@ -77,6 +77,22 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
     return v;
 }
 
+/// Local root-only LRU mode: an initial periodic checkpoint is not a shared-prefix root. Let it rotate too.
+/// Preserve tail preference, explicit pin=N marks, the newest point and the bounded all-pinned fallback.
+inline size_t periodic_victim(const uint64_t* stamps, size_t n, int64_t cap, const bool* tail, const bool* pinned) {
+    if (cap < 2 || n < 2) return 0;
+    size_t newest = 0;
+    for (size_t i = 1; i < n; ++i) if (stamps[i] > stamps[newest]) newest = i;
+    if (tail)
+        for (size_t i = 0; i < n; ++i)
+            if (tail[i] && i != newest && !(pinned && pinned[i])) return i;
+    size_t victim = n;
+    for (size_t i = 0; i < n; ++i)
+        if (i != newest && !(pinned && pinned[i]) && (victim == n || stamps[i] < stamps[victim])) victim = i;
+    if (victim != n) return victim;
+    return eviction_victim(stamps, n, cap, tail, pinned);
+}
+
 /// #2409: what a conversation restore can allocate on a card. It writes into session buffers that already exist; the one
 /// thing it may create is the calling thread's private copy stream for that card (conversation_copy.hpp), which it takes
 /// from the pool of finished threads when there is one, and the first launch of the two small residency kernels loads
