@@ -99,6 +99,7 @@
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/program/prompt_refill.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -16803,7 +16804,16 @@ int main(int argc, char** argv) {
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
+                static const bool parallel = [] { const char* v = std::getenv("STRATA_REFILL_DIRECT"); return v && std::atoi(v) != 0; }();
+                static const bool verify = [] { const char* v = std::getenv("STRATA_REFILL_CHECK"); return v && std::atoi(v) != 0; }();
+                std::vector<int32_t> completed;
+                if (parallel && srcp == &arena_src && !refill_blocking()) {
+                    if (!strata::program::refill_direct(*srcp, *p.cache, p.dev, g.n_expert, p.lent, completed, verify, e)) return false;
+                    for (const auto& [i, slot] : p.lent)
+                        if (std::binary_search(completed.begin(), completed.end(), i)) host_res[(size_t) i] = slot;
+                }
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (std::binary_search(completed.begin(), completed.end(), i)) continue;
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy

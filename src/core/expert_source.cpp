@@ -5538,6 +5538,110 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
 
 }  // namespace
 
+// R13: O_DIRECT helpers.  A blob's file offset is 256-byte aligned but rarely 4 KiB, its length is not a
+// 4 KiB multiple, and the ring destinations are plain heap vectors - none of which O_DIRECT accepts.  Every
+// direct read therefore covers the blob with the enclosing 4 KiB-aligned span into a thread-local aligned
+// bounce buffer, and the exact blob bytes are memcpy'd out of it.  One extra 2.18 MB copy (~0.1 ms) against
+// the page-cache alloc/copy/DONTNEED cycle it removes.
+namespace {
+
+/// Full pread; a short read on a valid regular fd is EOF-level trouble, so it fails the read.
+bool pread_full_d(int fd, void* dst, size_t n, off_t off) {
+    uint8_t* p = (uint8_t*) dst;
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread(fd, p + done, n - done, off + (off_t) done);
+        if (r <= 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+/// One aligned bounce buffer per thread, grown to the largest blob (plus the 4 KiB head/tail over-read).
+uint8_t* tls_bounce(size_t bytes) {
+    struct Buf { void* p = nullptr; ~Buf() { std::free(p); } };
+    thread_local Buf buf;
+    thread_local size_t cap = 0;
+    if (cap < bytes) {
+        void* q = nullptr;
+        if (posix_memalign(&q, 4096, bytes) != 0) return nullptr;
+        std::free(buf.p);
+        buf.p = q;
+        cap = bytes;
+    }
+    return (uint8_t*) buf.p;
+}
+
+/// R20: what alignment does O_DIRECT *actually* require for this file?  The code assumed 4096.  Here the NVMe
+/// reports logical_block_size 512 and btrfs accepts 512-aligned direct reads, so that assumption was 8x
+/// stricter than necessary - and because a blob's stride is 2,176,000 = 2^10 x 2125 bytes, only 1 blob in 4
+/// sits on a 4 KiB boundary.  The other 75% paid a full-size bounce + memcpy on EVERY miss.
+///
+/// Probed rather than taken from sysfs: a real O_DIRECT pread at an offset that is a multiple of 512 but NOT
+/// of 1024 succeeds only if the whole stack (fs + block layer + device) truly permits 512.  That tests the
+/// exact operation we are about to rely on, which a sysfs value or a statx claim does not.  Anything
+/// unexpected keeps the old, always-safe 4096 behaviour, so this cannot break another filesystem.
+uint64_t probe_direct_alignment(int fd, uint64_t file_bytes) {
+    constexpr uint64_t kProbeLen = 512;
+    uint64_t off = 512;                        // 512-aligned, deliberately NOT 1024-aligned
+    if (file_bytes < off + kProbeLen) return 4096;
+    void* buf = nullptr;
+    if (posix_memalign(&buf, 4096, kProbeLen) != 0) return 4096;  // a 4096-aligned buffer is never the limiter
+    const ssize_t r = ::pread(fd, buf, (size_t) kProbeLen, (off_t) off);
+    std::free(buf);
+    if (r != (ssize_t) kProbeLen) return 4096;  // EINVAL or anything else: stay on the strict, safe path
+    return 512;
+}
+
+}  // namespace
+
+// R13: read the blob's bytes through `direct_fd_` into `dst`.  Returns the blob length, or -1 on any
+// failure (the caller falls back to the buffered pread, so a exotic filesystem cannot break the engine).
+int64_t ArenaExpertSource::direct_read_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    if (!direct_ok_ || direct_fd_ < 0 || dst == nullptr) return -1;
+    if (layer < 0 || expert < 0 || expert >= n_expert_) return -1;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    if (len == 0) return -1;
+    const uint64_t off = lay.blob_offset(layer, expert);
+    if (off + len > file_map_bytes_) return -1;
+    constexpr uint64_t A = 4096;
+    const uint64_t off_al = off & ~(A - 1);
+    const uint64_t span = ((off + len + A - 1) & ~(A - 1)) - off_al;
+    uint8_t* bounce = tls_bounce((size_t) span);
+    if (bounce == nullptr) return -1;
+    if (!pread_full_d(direct_fd_, bounce, (size_t) span, (off_t) off_al)) return -1;
+    std::memcpy(dst, bounce + (off - off_al), (size_t) len);
+    return (int64_t) len;
+}
+
+// R13: read `len` bytes at file offset `off` (arbitrary alignment) through `direct_fd_` into `dst`.
+//
+// R20: the alignment used to be hard-coded 4096, which forced EVERY miss through a full-size bounce buffer
+// plus a 2.18 MB memcpy: a blob's stride is 2,176,000 = 2^10 x 2125 bytes, so only 1 blob in 4 starts on a
+// 4 KiB boundary.  The device's real requirement is its 512-byte logical block size (probed at open into
+// `direct_align_`), which every blob offset (1024-aligned) and every blob length (512-aligned) already
+// satisfies - so the read now lands directly in its destination and the copy is gone.  At ~260 misses/token
+// that was ~1.1 GB/s of read+write DRAM traffic stolen from the CPU expert kernels, which are themselves
+// bandwidth-bound, plus the CPU on 10-16 reader threads.
+bool ArenaExpertSource::direct_read_span(uint64_t off, uint64_t len, uint8_t* dst) {
+    if (!direct_ok_ || direct_fd_ < 0 || dst == nullptr || len == 0) return false;
+    if (off + len > file_map_bytes_) return false;
+    const uint64_t A = direct_align_;
+    const bool dst_al = ((reinterpret_cast<uintptr_t>(dst) & (uintptr_t)(A - 1)) == 0);
+    if (((off | len) & (A - 1)) == 0 && dst_al)
+        return pread_full_d(direct_fd_, dst, (size_t) len, (off_t) off);   // the no-copy path
+    // Something is genuinely unaligned for this device: cover the blob with the enclosing aligned span in the
+    // bounce buffer, exactly as R13 did.  Correct on every filesystem, just slower.
+    const uint64_t off_al = off & ~(A - 1);
+    const uint64_t span = ((off + len + A - 1) & ~(A - 1)) - off_al;
+    uint8_t* bounce = tls_bounce((size_t) span);
+    if (bounce == nullptr) return false;
+    if (!pread_full_d(direct_fd_, bounce, (size_t) span, (off_t) off_al)) return false;
+    std::memcpy(dst, bounce + (off - off_al), (size_t) len);
+    return true;
+}
+
 namespace {
 /// The GGUF file that holds role `r` (0 gate, 1 up, 2 down) of layer `l`: a name beside the --native shard
 /// (native_experts.txt v3 per layer, v4 per role), or the --native shard itself.
@@ -5611,6 +5715,73 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         err = std::string("native experts from the GGUF: ") + e.what();
         return false;
     }
+}
+
+// unify: the prompt path's stager (and the lent-slot refills) on a file-backed arena.  A tier resident is pinned and
+// DMA'd straight from the tier (pinned() above), so the stager only asks here for the disk-resident blobs; those are
+// "transient" (the source copies them itself) so it never faults the mapping.  copy_blobs merges neighbouring
+// experts of one layer - the stager claims runs in file order - into one O_DIRECT preadv straight into its pinned
+// buffers (no bounce, no copy); anything unaligned or a failed read falls back per blob.
+bool ArenaExpertSource::transient(int64_t layer, int64_t expert) const {
+    if (file_map_ == nullptr || !direct_ok_ || direct_fd_ < 0) return false;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx < 0 || idx >= blobs_) return false;
+    return hot_slot_.empty() || hot_slot_[(size_t) idx] < 0;
+}
+
+bool ArenaExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    if (dst == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    const int64_t idx = layer * n_expert_ + expert;
+    if (file_map_ != nullptr && !hot_slot_.empty() && idx < blobs_ && hot_slot_[(size_t) idx] >= 0) {
+        std::memcpy(dst, hot_arena_ + hot_slot_[(size_t) idx], (size_t) len);
+        return true;
+    }
+    if (file_map_ != nullptr && direct_read_span(lay.blob_offset(layer, expert), len, dst)) return true;
+    return ExpertSource::copy_blob(layer, expert, dst);
+}
+
+bool ArenaExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
+    if (file_map_ == nullptr || !direct_ok_ || direct_fd_ < 0) return ExpertSource::copy_blobs(layers, experts, dst, n);
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t A = direct_align_;
+    size_t i = 0;
+    while (i < n) {
+        const int64_t l = layers[i];
+        const uint64_t len = lay.blob_bytes(l), off0 = lay.blob_offset(l, experts[i]);
+        const bool al = ((off0 | len) & (A - 1)) == 0;
+        size_t j = i + 1;   // a run: the same layer, the next expert in the file, every buffer aligned
+        auto dst_ok = [&](size_t k) { return transient(layers[k], experts[k]) && ((uintptr_t) dst[k] & (A - 1)) == 0; };
+        if (al && dst_ok(i))
+            while (j < n && j - i < 16 && layers[j] == l && experts[j] == experts[j - 1] + 1 && dst_ok(j)) ++j;
+        if (al && dst_ok(i) && j - i > 1) {
+            struct iovec iov[16];
+            for (size_t k = i; k < j; ++k) iov[k - i] = {dst[k], (size_t) len};
+            const size_t want = (size_t) len * (j - i);
+            size_t got = 0;
+            while (got < want) {   // a short read resumes in the iovec it stopped in
+                size_t skip = got, v = 0;
+                while (skip >= iov[v].iov_len) skip -= iov[v++].iov_len;
+                struct iovec rest[16];
+                size_t nv = 0;
+                for (size_t k = v; k < j - i; ++k) rest[nv++] = iov[k];
+                rest[0].iov_base = (uint8_t*) rest[0].iov_base + skip;
+                rest[0].iov_len -= skip;
+                const ssize_t r = ::preadv(direct_fd_, rest, (int) nv, (off_t) (off0 + got));
+                if (r <= 0) break;
+                got += (size_t) r;
+            }
+            if (got == want) { i = j; continue; }
+            for (size_t k = i; k < j; ++k)   // the batch failed: each on its own
+                if (!copy_blob(layers[k], experts[k], dst[k])) return false;
+            i = j;
+            continue;
+        }
+        if (!copy_blob(layers[i], experts[i], dst[i])) return false;
+        ++i;
+    }
+    return true;
 }
 
 // Plan v0.3 P6: the arena from the model's GGUF shards.  Each layer's gate, up and down tensors hold the 512

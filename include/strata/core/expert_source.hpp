@@ -263,6 +263,49 @@ public:
     /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
     /// here so it overlaps the quantisation, and a prefetching source in Phase 3 wants the ids.
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
+    /// R5-fetch: read the whole blob for `(layer, expert)` into `dst` (which the caller sizes to at least
+    /// `blob_bytes(layer)`), by-passing the mapped pointer.  A file-backed arena answers with one sequential
+    /// `pread` (the drive's own throughput) or a memcpy when the hot tier holds the blob; a resident arena
+    /// memcpy's.  Returns the bytes read, or -1 when the source cannot (the caller then uses `blob()`).
+    virtual int64_t read_blob(int64_t layer, int64_t expert, void* dst) { (void) expert; (void) dst; (void) layer; return -1; }
+    /// R8: `read_blob` without the stats bookkeeping, so several staging readers can call it concurrently
+    /// (prefill's reader pool).  Same contract; -1 when the source cannot produce the blob this way.
+    virtual int64_t read_blob_raw(int64_t layer, int64_t expert, void* dst) {
+        (void) layer; (void) expert; (void) dst; return -1;
+    }
+    /// R8b: prefill admission hook (see `ArenaExpertSource::dc_stage_admit`).  A no-op for sources without
+    /// an adaptive tier.
+    virtual bool stage_admit(int64_t layer, int64_t expert, const uint8_t* bytes) {
+        (void) layer; (void) expert; (void) bytes; return false;
+    }
+    /// **R7: SPLIT THE WAIT FROM THE READ SO IT CAN BE HIDDEN.**  `begin_layer` used to submit the layer's
+    /// whole-blob reads AND block until they landed, which put the drive's latency on the critical path in front
+    /// of the CPU's own drain - measured on the IQ3_XXS pack, 176 ms of a 272 ms window where the CPU had 57 ms
+    /// of work it could have been doing.  A source that prefetches now returns from `begin_layer` with the reads
+    /// IN FLIGHT, answers `ring_pending` for the entries that are still coming, and blocks in `wait_layer`.
+    /// Callers that cannot interleave anything (`expert_pool_dispatch`'s single-token path) simply call
+    /// `wait_layer` immediately, which is exactly the old behaviour.
+    virtual void wait_layer() {}
+    virtual bool uses_read_ring() const { return false; }
+    /// R27 LOOKAHEAD: layer `layer`'s routed-expert input for `n_tok` positions (`x_f`, n_tok x n_embd f32) is
+    /// handed over the moment the doorbell rings; a source with a host copy of the routers predicts layer
+    /// `layer + 1`'s experts from it and starts reading the non-resident ones a whole layer early.
+    /// E1 EARLY ISSUE: the routing of the NEXT pool call is already known (its doorbell rang while the host is
+    /// still on the current call); start its misses' reads now.  Thread-safe against begin/wait_layer.
+    virtual void early_issue(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
+    virtual void lookahead(int64_t layer, const float* x_f, int64_t n_tok, int64_t n_embd) {
+        (void) layer; (void) x_f; (void) n_tok; (void) n_embd;
+    }
+    /// True when `(layer, expert)`'s bytes are being read and are NOT yet valid.  A source with no prefetch
+    /// answers false for everything, so the split reduces to the old code path.
+    virtual bool ring_pending(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// **R7: ASK THE KERNEL TO START READING THIS LAYER'S EXPERTS NOW.**  Prefill stages one blob at a time
+    /// on the host thread, so - exactly like decode before the two-pass split - the drive sits at QD1 and a
+    /// 33k-token prompt measured 498 s for 330 GB of reads (0.67 GB/s, the drive's QD1 rate).  Prefill knows
+    /// the whole layer's expert set up front and processes it in file-offset order, so a WILLNEED over that
+    /// list turns the QD1 stream into near-sequential readahead at the drive's full rate and the staging
+    /// reads become page-cache hits.  A source without a file is a no-op.
+    virtual void prefetch(int64_t layer, const int32_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
     /// A file-backed source: start reading this expert's pages now (it will be needed by the CPU); no-op elsewhere.
