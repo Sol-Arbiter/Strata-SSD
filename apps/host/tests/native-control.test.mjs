@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import {readFileSync,readdirSync,mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {nativeFixture,finishJob} from './helpers/native-fixture.mjs';
+test('maintained engine refuses update and rollback before starting a child job',async()=>{
+ const f=nativeFixture();try{
+  await f.control.refresh();mkdirSync(join(f.repo,'local-maintenance'));writeFileSync(join(f.repo,'local-maintenance','managed.json'),'{}');
+  const calls=f.calls.length;
+  for(const kind of ['update-engine','update-strata','rollback','install-engine-file'])assert.throws(()=>f.control.operation(kind),/maintained performance changes/);
+  assert.equal(f.calls.length,calls);
+  assert.equal(f.control.state().jobs.length,0);
+ }finally{await f.cleanup();}
+});
 test('native instances isolate devices, ports, IDs and private keys; default loading switches one model',async()=>{
  const f=nativeFixture();try{
   await f.control.refresh(true);const load=async args=>{const job=f.control.operation('load',args);const done=await finishJob(f.control,job.id);assert.equal(done.state,'done',done.error);return f.control.resolveInstance(done.result.instanceId);};
