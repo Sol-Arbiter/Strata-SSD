@@ -6912,15 +6912,206 @@ uint64_t ArenaExpertSource::regrow_pressure(uint64_t bytes) {
     return n;
 }
 
+void ArenaExpertSource::dc_init(int64_t slot_bytes) {
+    dc_slot_bytes_ = (uint64_t) slot_bytes;
+    dc_slots_ = hot_cap_ > 0 ? (int64_t) (hot_cap_ / dc_slot_bytes_) : 0;
+    dc_prev_.assign((size_t) dc_slots_, -1);
+    dc_next_.assign((size_t) dc_slots_, -1);
+    dc_idx_.assign((size_t) dc_slots_, -1);
+    dc_epoch_.assign((size_t) dc_slots_, 0);
+    dc_count_.assign((size_t) dc_slots_, 0);
+    dc_free_.clear();
+    dc_head_ = dc_tail_ = -1;
+    dc_admit_list_.clear();
+    dc_admits_ = dc_evicts_ = dc_fallbacks_ = 0;
+}
+
+void ArenaExpertSource::dc_unlink(int32_t s) {
+    // R22: a slot in `dc_free_` is DETACHED (prev = next = -1, head != s): touching the -1 sentinels here used
+    // to set head = tail = -1 and silently collapse the LRU to one slot (the double-unlink bug the alloc
+    // comment warns about).  Shed slots join the free list, so allocations from it now hit this path: detached
+    // nodes are skipped, the list stays intact.
+    const int32_t p = dc_prev_[(size_t) s], n = dc_next_[(size_t) s];
+    if (p < 0 && n < 0 && dc_head_ != (int32_t) s) return;
+    if (p >= 0) dc_next_[(size_t) p] = n; else dc_head_ = n;
+    if (n >= 0) dc_prev_[(size_t) n] = p; else dc_tail_ = p;
+    dc_prev_[(size_t) s] = dc_next_[(size_t) s] = -1;
+}
+
+void ArenaExpertSource::dc_link_head(int32_t s) {
+    dc_prev_[(size_t) s] = -1;
+    dc_next_[(size_t) s] = dc_head_;
+    if (dc_head_ >= 0) dc_prev_[(size_t) dc_head_] = s;
+    dc_head_ = s;
+    if (dc_tail_ < 0) dc_tail_ = s;
+}
+
+void ArenaExpertSource::dc_touch(int32_t s) {
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    dc_touch_locked(s);
+}
+
+void ArenaExpertSource::dc_touch_locked(int32_t s) {
+    if (s < 0 || s >= (int32_t) dc_slots_) return;
+    if (dc_head_ != s) {
+        dc_unlink(s);
+        dc_link_head(s);
+    }
+    dc_epoch_[(size_t) s] = window_epoch_;
+    // R8.1: frequency.  A one-shot miss (a diverse generation's novel expert) stays cheap to evict; a blob
+    // the workload keeps re-referencing gets expensive to evict.  Capped so a long-lived favourite cannot
+    // become untouchable.
+    if (dc_count_[(size_t) s] < 4095) ++dc_count_[(size_t) s];
+}
+
+int32_t ArenaExpertSource::dc_alloc(int64_t idx) {
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    return dc_alloc_locked(idx);
+}
+
+int32_t ArenaExpertSource::dc_alloc_locked(int64_t idx) {
+    int32_t s;
+    if (!dc_off_.empty()) {
+        // H1: exact mode - the blob's own size class only
+        const int64_t l = idx / n_expert_;
+        if (l < 0 || l >= (int64_t) dc_cls_of_layer_.size()) return -1;
+        const uint8_t c = dc_cls_of_layer_[(size_t) l];
+        auto& fr = dc_freec_[c];
+        if (!fr.empty()) {
+            s = fr.back();
+            fr.pop_back();
+        } else {
+            int32_t best = -1;
+            uint16_t best_count = 0xffff;
+            int32_t v = dc_tail_;
+            for (int scanned = 0, walked = 0; v >= 0 && scanned < 512 && walked < 16384; ++walked, v = dc_prev_[(size_t) v]) {
+                if (dc_cls_[(size_t) v] != c) continue;
+                ++scanned;
+                if (dc_epoch_[(size_t) v] == window_epoch_) continue;
+                const uint16_t cnt = dc_count_[(size_t) v];
+                if (cnt < best_count) { best_count = cnt; best = v; if (cnt == 0) break; }
+            }
+            if (best < 0) return -1;
+            s = best;
+            const int64_t vidx = dc_idx_[(size_t) s];
+            if (vidx >= 0 && vidx < (int64_t) hot_slot_.size()) hot_slot_[(size_t) vidx] = -1;
+            ++dc_evicts_;
+        }
+        dc_idx_[(size_t) s] = (int32_t) idx;
+        dc_touch_locked(s);
+        dc_count_[(size_t) s] = 1;
+        return s;
+    }
+    if (!dc_free_.empty()) {
+        s = dc_free_.back();
+        dc_free_.pop_back();
+    } else {
+        // R8.1: EVICT BY FREQUENCY, WITH LRU AS THE TIE-BREAK.  The pure-LRU form thrashes on a diverse
+        // long generation: every miss is a one-shot (measured: 9,754 misses, 0% window-to-window repeat),
+        // so the flood admitted and evicted 15,914 blobs in one request and decode fell to 7.6 tok/s while
+        // the resident profile content - which WOULD have been hit - was flushed.  The victim is now the
+        // lowest-hit-count slot within a bounded walk from the LRU tail (LRU position breaks ties), so a
+        // one-shot flood recycles among itself and never pushes out content the workload actually re-uses.
+        s = -1;
+        int32_t best = -1;
+        uint16_t best_count = 0xffff;
+        int32_t v = dc_tail_;
+        for (int scanned = 0; v >= 0 && scanned < 512; ++scanned, v = dc_prev_[(size_t) v]) {
+            if (dc_epoch_[(size_t) v] == window_epoch_) continue;   // this window's own bytes
+            const uint16_t c = dc_count_[(size_t) v];
+            if (c < best_count) { best_count = c; best = v; if (c == 0) break; }
+        }
+        if (best < 0) return -1;   // every slot is in use by this window: fall back to the legacy ring
+        s = best;
+        const int64_t vidx = dc_idx_[(size_t) s];
+        if (vidx >= 0 && vidx < (int64_t) hot_slot_.size()) hot_slot_[(size_t) vidx] = -1;
+        ++dc_evicts_;
+        // NO explicit unlink here: `dc_touch_locked` below unlinks the victim (it is still in the list) and
+        // relinks it at the head.  Unlinking twice corrupts the intrusive list - the second unlink reads the
+        // -1 sentinels and sets head = tail = -1, which silently collapses the LRU to one slot and every
+        // later allocation evicts nothing (measured: 394 admissions against 16,671 ring fallbacks).
+    }
+    dc_idx_[(size_t) s] = (int32_t) idx;
+    dc_touch_locked(s);
+    dc_count_[(size_t) s] = 1;   // admitted: one shot of credit until the workload proves otherwise
+    return s;
+}
+
+// R8b: **PREFILL ADMISSIONS.**  See the header.  `bytes` are the staging buffer's landed copy of
+// `(layer, expert)`; a resident blob just gets its frequency touch, a miss takes a slot (evicting the
+// lowest-value victim) and memcpy's in.  Called from prefill's consume step, host thread, serialized against
+// the decode path - but NOT against prefill's own reader threads touching resident blobs, hence the lock.
+bool ArenaExpertSource::dc_stage_admit(int64_t layer, int64_t expert, const uint8_t* bytes) {
+    if (dc_slots_ <= 0 || hot_slot_.empty() || bytes == nullptr) return false;
+    if (layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx < 0 || idx >= blobs_) return false;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    if (len == 0 || len > dc_slot_bytes_) return false;
+    std::lock_guard<std::mutex> lk(dc_mu_);
+    // R22: THE STATIC TIER REFILLS THE GOVERNOR'S SHED.  A static tier (STRATA_STATIC_TIER) used to refuse
+    // every runtime admission; that is still the case while all its slots are home - but after
+    // `shed_pressure` frees slots for the host's RAM, the prefill staging is exactly the path that can put
+    // the prompt's own working set back, so a static tier admits INTO THE FREE LIST only.  The check sits
+    // INSIDE the tier lock on purpose: a reader that raced the empty-check past the lock could otherwise
+    // fall into dc_alloc_locked's EVICT path (path B) and flush profile content - the one thing a static
+    // tier must never do.  The R10 flood rules (count = 0) cap it: a shed tier cannot be refilled past
+    // its own freed size.
+    if (!dynamic_tier_ && !dc_any_free()) return false;
+    if (hot_slot_[(size_t) idx] >= 0) {          // resident: this prompt's evidence of reuse
+        { const int32_t ts = slot_of_off(hot_slot_[(size_t) idx]); if (ts >= 0) dc_touch_locked(ts); }
+        return true;
+    }
+    const int32_t s = dc_alloc_locked(idx);
+    if (s < 0) return false;
+    std::memcpy(hot_arena_ + slot_off(s), bytes, (size_t) len);
+    hot_slot_[(size_t) idx] = (int64_t) slot_off(s);
+    // R10: prefill admissions enter with ZERO credit, not one.  A big prompt's sweep admits ~24k blobs
+    // against ~11.6k slots; with count=1 the flood tied the untouched profile blobs and the LRU
+    // tie-break evicted the PROFILE side (it is always older), so the decode after a prefill lost its
+    // hot set (measured: multi-topic median 7.4 tok/s with the flood, 8.4 with admissions off).  With
+    // count=0 the flood recycles among itself unless a later touch proves the blob hot - the same
+    // rule the decode ring earns its count=1 credit by.
+    dc_count_[(size_t) s] = 0;
+    ++dc_stage_admits_;
+    return true;
+}
+
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr) return nullptr;
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);
-    // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
-    // this class over `FileExpertSource`.
-    return base_ + arena_off(layer, expert);
+    if (file_map_ == nullptr) return base_ + arena_off(layer, expert);
+    ++blob_stats_.requests;
+    // R8: the hot tier is checked FIRST.  An admission is committed here in `wait_layer`, before the pass-1
+    // `blob()` calls run - and a committed blob must NOT fall through to the ring check, because its ring
+    // slot (when it has one at all) is the legacy staging buffer, not the memory its bytes were read into.
+    if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) {
+        ++hot_lookups_;
+        ++hot_hits_;
+        ++blob_stats_.hot;
+        if (dc_slots_ > 0 && !ex_on_) { const int32_t ts = slot_of_off(hot_slot_[(size_t) idx]); if (ts >= 0) dc_touch(ts); }   // E1: begin_layer touched it
+        return hot_arena_ + hot_slot_[(size_t) idx];
+    }
+    // R5-fetch: the ring serves THIS layer's pread misses (see begin_layer); `ring_layer_` pins the validity
+    // to the layer the reads were issued for, so a later `blob()` (the profile fill, prefill's staging) can
+    // never see a previous layer's bytes.
+    if (ex_on_ && (size_t) idx < ej_of_.size() && ej_of_[(size_t) idx] >= 0) return nullptr;   // E1: still landing
+    if (layer == ring_layer_ && (int64_t) ring_of_.size() == blobs_ && ring_of_[(size_t) idx] >= 0) {
+        ++blob_stats_.ring;
+        const int64_t r = ring_of_[(size_t) idx];
+        if (r == kExPend) return nullptr;                                         // E1: not landed yet
+        if (r >= kRingSlots) return la_buf_[(size_t) (r - kRingSlots)].data();   // R27 lookahead slot
+        return ring_[(size_t) r].data();
+    }
+    // R7: the fall-through is a fault on the file mapping.  If the page is in the page cache it is a DRAM read;
+    // if not, the kernel goes to the drive for it, 4 KiB at a time.  This is the path the R5 pread ring exists
+    // to avoid, and counting it is how a run says whether it avoided it.
+    ++blob_stats_.map;
+    return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
 }
 
 const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {

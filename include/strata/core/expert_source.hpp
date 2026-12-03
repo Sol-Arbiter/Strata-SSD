@@ -1386,6 +1386,50 @@ private:
     uint64_t hot_cap_ = 0, hot_used_ = 0;
     int64_t hot_count_ = 0;
     int64_t hot_hits_ = 0, hot_lookups_ = 0;
+    // ---- R8: the adaptive LRU tier.  The arena is carved into fixed slots of `dc_slot_bytes_` (the largest
+    // blob, 4 KiB-rounded; blob sizes are uniform within ~1% so the waste is negligible), which makes
+    // allocation, eviction and the LRU all O(1) array walks with no allocator and no fragmentation.  `blob()`
+    // stays keyed on `hot_slot_` (blob index -> byte offset); the slot id is that offset divided by
+    // `dc_slot_bytes_`, and the LRU is an intrusive list over slot ids.
+    bool dynamic_tier_ = true;
+    uint64_t dc_slot_bytes_ = 0;
+    /// X3: HYBRID TIER.  With a packed static tier plus `STRATA_LRU_GIB`, the LRU's fixed slots start at this
+    /// arena offset (after the packed blobs, slot-aligned).  0 = the slot-only layout, unchanged.
+    uint64_t lru_base_ = 0;
+    /// H1: EXACT-SIZE LRU SLOTS (`STRATA_LRU_EXACT`, hybrid tier only).  The fixed slot is the largest blob
+    /// (2.54 MiB) but this pack's layers run 1.51-2.33 MB, so a fixed-slot LRU wasted ~25% of its bytes.  Exact
+    /// mode carves one pool per blob-size class (equal slot count per layer), each slot its class's 4 KiB-rounded
+    /// size, so `slot_off` is a table and eviction stays within the class.  Empty `dc_off_` = fixed layout.
+    std::vector<uint64_t> dc_off_;             ///< per slot: absolute arena offset (exact mode), ascending
+    std::vector<uint8_t> dc_cls_;              ///< per slot: size class
+    std::vector<uint8_t> dc_cls_of_layer_;     ///< per layer: size class
+    std::vector<std::vector<int32_t>> dc_freec_;   ///< per class: free-slot stack (exact mode)
+    uint64_t slot_off(int64_t s) const {
+        return dc_off_.empty() ? lru_base_ + (uint64_t) s * dc_slot_bytes_ : dc_off_[(size_t) s];
+    }
+    int32_t slot_of_off(int64_t off) const {
+        if (off < 0 || (uint64_t) off < lru_base_ || dc_slot_bytes_ == 0) return -1;
+        if (dc_off_.empty()) return (int32_t) (((uint64_t) off - lru_base_) / dc_slot_bytes_);
+        auto it = std::upper_bound(dc_off_.begin(), dc_off_.end(), (uint64_t) off);
+        if (it == dc_off_.begin()) return -1;
+        --it;
+        return *it == (uint64_t) off ? (int32_t) (it - dc_off_.begin()) : -1;
+    }
+    bool dc_any_free() const {
+        if (!dc_free_.empty()) return true;
+        for (const auto& f : dc_freec_) if (!f.empty()) return true;
+        return false;
+    }
+    int64_t dc_slots_ = 0;
+    std::vector<int32_t> dc_prev_, dc_next_;   ///< per slot: LRU neighbours (-1 = none)
+    std::vector<int32_t> dc_idx_;              ///< per slot: blob index it holds, or -1 when free
+    std::vector<uint32_t> dc_epoch_;           ///< per slot: window epoch of the last touch/admit
+    std::vector<uint16_t> dc_count_;           ///< per slot: decayed hit count (frequency-aware eviction)
+    std::vector<int32_t> dc_free_;             ///< free-slot stack
+    int32_t dc_head_ = -1, dc_tail_ = -1;      ///< LRU: head = most recent
+    std::vector<int64_t> dc_admit_list_;       ///< this layer's pending admissions (blob idx), committed in wait_layer
+    int64_t dc_admits_ = 0, dc_evicts_ = 0, dc_fallbacks_ = 0;
+    int64_t dc_stage_admits_ = 0;              ///< R8b: prefill admissions
     // ---- R22: the ELASTIC tier (the pressure governor).  `cudaHostRegister` pins pages (unswappable) and a
     // tier whose whole 24 GiB is registered+mlocked is what an over-subscribed box dies on (2026-10-04/05:
     // zram collapse, then cublasCreate).  Registration is in 2 GiB SLICES and `hot_reg_` tracks which slices
@@ -1395,6 +1439,25 @@ private:
     std::vector<std::atomic<bool>> hot_reg_;    ///< per slice (~2 GiB = 12 slices per 24 GiB tier): the registration is live
     uint64_t hot_slice_slots_ = 0;              ///< whole slots per slice, computed in pin_hot
     uint64_t hot_shed_ = 0;                     ///< bytes handed back to the host so far
+    /// R8b: guards the LRU structures when prefill's READER threads touch them (decode's mutators are all
+    /// host-thread and never overlap prefill, but prefill touches run concurrently on the reader pool).
+    ///
+    /// R22 measured this lock as a possible prefill bottleneck and found it is NOT one - leave it alone.
+    /// Every staging read does hold the mutex across a whole-blob (2.18 MB) memcpy, and `rd-wait` is 83% of
+    /// MoE time, so narrowing the critical section looked like the obvious 2x.  It is not: a `shared_mutex`
+    /// (`read_blob_raw` shared, `dc_stage_admit` unique) measured 2.2x WORSE, because the reader publishes its
+    /// slot's `done` flag only AFTER `stage_admit`, which then waits for the exclusive side behind 16 readers
+    /// holding shared across their copies - writer starvation on the very flag the consumer blocks on.  And
+    /// moving just the memcpy out (touch kept under the lock, for the epoch stamp that prevents eviction) was
+    /// indistinguishable from baseline at n=6 (median 192 vs 197 tok/s, both min~110/max~300 - see REPORT).
+    std::mutex dc_mu_;
+    void dc_init(int64_t slot_bytes);
+    int32_t dc_alloc(int64_t idx);             ///< a free or evicted slot for blob `idx`, or -1
+    void dc_touch(int32_t slot);               ///< move to LRU head, stamp the window epoch
+    void dc_touch_locked(int32_t slot);
+    int32_t dc_alloc_locked(int64_t idx);
+    void dc_unlink(int32_t slot);
+    void dc_link_head(int32_t slot);
     /// R7: inclusive source counters; see `BlobStats`.
     BlobStats blob_stats_{};
     bool hot_locked_ = false;
