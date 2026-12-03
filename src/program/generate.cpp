@@ -4399,6 +4399,10 @@ int main(int argc, char** argv) {
             try {
                 strata::GgufFile pg(o.ple_gguf);
                 if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                // A foreign table-only shard supplies PLE without joining this model's dense shard set (#3280).
+                // Keep mixed shards subject to the existing split metadata and projection validation.
+                if (pg.tensors().size() == 1 && pg.tensors().front().name == "per_layer_token_embd.weight")
+                    ple_only = true;
             } catch (const std::exception&) {}
             if (!ple_only &&
                 std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
