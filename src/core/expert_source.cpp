@@ -6443,12 +6443,36 @@ uint64_t ArenaExpertSource::arena_off(int64_t layer, int64_t expert) const {
 }
 
 bool ArenaExpertSource::pcie_layer(int64_t layer) const {
+    if (file_map_ != nullptr) {
+        // A sliced tier has no single base alias. The modern dispatcher still checks pinned() for each
+        // selected blob; this gate says the tier can provide GPU-visible RAM at all.
+        static const bool enabled = [] { const char* v = std::getenv("STRATA_TIER_PCIE"); return v == nullptr || std::atoi(v) != 0; }();
+        return enabled && hot_dev_ok_ && layer >= 0 && layer < strata::kernels::cpu::expert_layout().n_layers;
+    }
     if (!ranges_) return device_alias(layer, 0) != nullptr;   // the prefix rule (ExpertSource's default)
     return layer >= 0 && (size_t) layer < layer_pcie_.size() && layer_pcie_[(size_t) layer] != 0;
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (base_ == nullptr || layer < 0 || layer >= strata::kernels::cpu::expert_layout().n_layers ||
+        expert < 0 || expert >= n_expert_)
+        return false;
+    // R9b: a TIER-RESIDENT blob's host pointer is inside the cudaHostRegistered tier - safe for async DMA.
+    // The in-flight ring blobs are NOT (their bytes land in the tier only when `wait_layer` commits), and the
+    // file mapping never is.  `blob()` answers tier residents first, so this predicate agrees with the pointer
+    // `blob()` returns for exactly the blobs that can be staged to the GPU.
+    if (file_map_ != nullptr) {
+        // R22: a blob is DMA-able when its slot's SLICE still has a live registration (the governor may have
+        // shed the slice: unregistered pages are reclaimable, and a DMA over them would read zero-fill or
+        // garbage); hot_slot_ alone is no longer the whole truth.
+        if (hot_reg_.empty() || hot_slot_.empty()) return false;
+        const int64_t idx = layer * n_expert_ + expert;
+        if (idx < 0 || idx >= blobs_ || hot_slot_[(size_t) idx] < 0) return false;
+        // the offset is slot_id * dc_slot_bytes_; the slice id is slot_id / hot_slice_slots_
+        const size_t slice = (size_t) ((uint64_t) hot_slot_[(size_t) idx] / (hot_slice_slots_ * dc_slot_bytes_));
+        return slice < hot_reg_.size() && slice < hot_dev_slice_.size() &&
+               hot_reg_[slice].load(std::memory_order_acquire) && hot_dev_slice_[slice] != nullptr;
+    }
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
     return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
@@ -6461,6 +6485,19 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
         const uint64_t off = arena_off(layer, expert);
         const int64_t i = pin_range_of(off, rl.blob_bytes(layer));
         return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
+    }
+    // The new Auto path uses a GPU copy kernel. Resolve through the blob's registered slice rather
+    // than a nonexistent whole-tier alias; registration and slice boundaries are checked per blob.
+    if (file_map_ != nullptr) {
+        if (!hot_dev_ok_ || !pinned(layer, expert)) return nullptr;
+        const int64_t idx = layer * n_expert_ + expert;
+        const uint64_t off = (uint64_t) hot_slot_[(size_t) idx];
+        const uint64_t span = hot_slice_slots_ * dc_slot_bytes_;
+        const size_t slice = (size_t) (off / span);
+        const uint64_t start = (uint64_t) slice * span;
+        const uint64_t end = std::min(start + span, hot_cap_);
+        if (off + strata::kernels::cpu::expert_layout().blob_bytes(layer) > end) return nullptr;
+        return hot_dev_slice_[slice] + (off - start);
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();

@@ -231,6 +231,10 @@ public:
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
+    /// R9b: can this source feed the GPU's PCIe expert path at all?  The plan builder needs a cheap per-layer
+    /// gate that does not depend on one arbitrary expert being resident (the old test,
+    /// `device_alias(layer, 0) != nullptr`, flapped per layer with an LRU tier).
+    virtual bool pcie_ready() const { return device_alias(0, 0) != nullptr; }
 
     /// CS-T: whether `blob(layer, expert)` would be assembled into a short-lived buffer (a native pack read from its
     /// GGUF shards in place, where an expert's gate, up and down rows are three separate slices).  Such a pointer
@@ -506,6 +510,14 @@ struct ExpertDispatch {
     int64_t layers = 0;
     int64_t experts = 0;
     int64_t missing = 0;
+
+    /// R21: --gpu-share.  0..256: the fraction (in 256ths) of a layer's DISTINCT experts - RAM-tier
+    /// hits included, not just the VRAM-cache misses - routed to the GPU through the pinned arena's
+    /// device alias, so the window's expert reads split across the CPU pool's cores and the PCIe path
+    /// at the same time.  0 = the legacy policy (misses only, the last pcie_num/256 of them).
+    int gpu_share = 0;
+    int64_t pcie_residents = 0;
+    int64_t dropped = 0;          ///< D1: routed experts dropped because they would have been a drive read   ///< R21: RAM-tier blobs this run sent over PCIe (vs the miss ones).
 
     // ================================ R4: THE VRAM TIER, MEASURED BEFORE IT IS USED ================================
     //
@@ -1301,6 +1313,12 @@ public:
     }
     /// Pin by need, after open(): the registered ranges (0 when the prefix rule, or nothing, is in force)
     size_t pin_ranges() const { return pin_start_.size(); }
+    bool pcie_ready() const override { return file_map_ != nullptr ? hot_dev_ok_ : !dev_slice_.empty(); }
+    /// unify: the prompt path's stager and the lent-slot refills read a file-backed arena's disk-resident blobs through
+    /// these (O_DIRECT, neighbouring blobs merged into one preadv) instead of faulting the mapping 4 KiB at a time.
+    bool transient(int64_t layer, int64_t expert) const override;
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
 
     /// What backing was obtained and why, for the startup print.  "The engine adapts to the machine it is on" is
     /// only true if the engine says what it got.
@@ -1461,6 +1479,15 @@ private:
     /// R7: inclusive source counters; see `BlobStats`.
     BlobStats blob_stats_{};
     bool hot_locked_ = false;
+    // ---- R9b: THE GPU's PCIe EXPERT PATH READS THE TIER.  Upstream's 95 tok/s comes from the GPU computing
+    // its share of every layer's experts (the default --pcie-frac 0.55) - but that path requires the blob's
+    // host memory to be REGISTERED (cudaHostRegister), and the mmap arena variant never registered anything,
+    // so `pinned()`/`device_alias()` were permanently false/null and decode ran 100% on the CPU pool
+    // (~330 ms/window serial, the measured wall).  Registering the mlocked LRU tier turns both back on:
+    // `fetch_dma` copies tier-resident blobs into VRAM staging at full PCIe rate beside the CPU's work, and
+    // the grouped kernel computes them on the GPU.  Tier residents are exactly the right 97%+ to offload.
+    bool hot_dev_ok_ = false;
+    std::vector<const uint8_t*> hot_dev_slice_;  ///< CUDA alias of each registered slice; blobs never cross slices
     std::vector<int64_t> hot_slot_;  ///< per blob index: byte offset in hot_arena_, or -1 when not pinned
     int64_t prefetched_ = 0;         ///< R5-prefetch: whole-blob WILLNEED submissions since startup
 };
