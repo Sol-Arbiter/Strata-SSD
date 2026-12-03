@@ -8091,6 +8091,45 @@ int main(int argc, char** argv) {
             o.expert_cache = (int) fit;
         }
     }
+    // ---- orca-port: THE HOST HOT TIER AND THE LAYERED VRAM TIER.
+    // R27: **VRAM FIRST.**  The card reads its experts at ~500 GB/s and the CPU pool at ~70, so the HOTTEST pairs belong
+    // on the card and the host hot tier (--hot-ram-gib, ArenaExpertSource::pin_hot, mlocked) takes the next slice: it is
+    // built AFTER the VRAM fill below, from the profile minus what the card actually admitted (per-layer quotas make
+    // that set no clean prefix).
+    const bool vram_first = o.hot_ram_gib > 0.0 && !profile.empty() && srcp == &arena_src;
+    if (o.hot_ram_gib > 0.0 && srcp != &arena_src)
+        std::fprintf(stderr, "strata generate: --hot-ram-gib is unnecessary here: the resident arena is already "
+                             "anonymous host memory\n");
+    if (vram_first && o.expert_cache <= 0) {   // no VRAM tier: the hot tier takes the top of the profile now
+        arena_src.pin_hot(profile, (uint64_t) (o.hot_ram_gib * 1073741824.0));
+        std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
+    }
+    // X5: LAYERED VRAM slots.  Per-layer admission + a profile: each layer gets as many slots as the global profile
+    // ranking puts in the byte budget `--expert-cache x max_blob`, each sized to that layer's blob (upstream's
+    // --expert-cache-per-layer sizing gives every layer the same count; STRATA_NO_LAYERED=1 selects it).
+    std::vector<int64_t> layer_count, layer_bytes;
+    const bool layered = o.hot_ram_gib > 0.0 && native_pack && o.expert_cache > 0 && o.expert_cache_per_layer && !profile.empty() &&
+                         std::getenv("STRATA_NO_LAYERED") == nullptr;
+    if (layered) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;
+        if (const char* eb = std::getenv("STRATA_VRAM_EXPERT_MIB")) budget = (uint64_t) std::atoll(eb) << 20;
+        layer_count.assign((size_t) g.n_layers, 0);
+        layer_bytes.assign((size_t) g.n_layers, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) layer_bytes[(size_t) l] = (int64_t) lay.blob_bytes(l);
+        uint64_t used = 0;
+        int64_t n = 0;
+        for (const auto& pr : profile) {
+            const uint64_t b = (lay.blob_bytes(pr.first) + 255) / 256 * 256;
+            if (used + b > budget) continue;
+            used += b;
+            ++layer_count[(size_t) pr.first];
+            ++n;
+        }
+        o.expert_cache = (int) n;
+        std::fprintf(stderr, "strata generate: X5 layered VRAM slots: %lld experts in %.2f GiB (uniform slots: %lld)\n",
+                     (long long) n, (double) used / 1073741824.0, (long long) (budget / lay.max_blob));
+    }
     // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
     // the largest blob would. The shared cache below sizes slots in profile order.
     // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
@@ -8099,7 +8138,7 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
-    if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+    if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer && !layered) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
@@ -8222,6 +8261,17 @@ int main(int argc, char** argv) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+            if (layered) {   // X5: every layer's count scaled by the same factor
+                int64_t have = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    have += layer_count[(size_t) l] * ((layer_bytes[(size_t) l] + 255) / 256 * 256);
+                const double f = have > 0 ? (double) keep_bytes / (double) have : 0.0;
+                int64_t n = 0;
+                for (auto& c : layer_count) { c = (int64_t) ((double) c * f); n += c; }
+                o.expert_cache = (int) n;
+                return n > 0;
+            }
+
             if (per_layer_bytes > 0) {
                 // Cutting the list short would put one layer's blob in the next layer's range.
                 const auto& lay = strata::kernels::cpu::expert_layout();
@@ -8251,6 +8301,13 @@ int main(int argc, char** argv) {
             return true;
         };
         auto cache_bytes = [&]() -> int64_t {
+            if (layered) {
+                int64_t b = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    b += layer_count[(size_t) l] * ((layer_bytes[(size_t) l] + 255) / 256 * 256);
+                return b;
+            }
+
             if (sized_slots.empty()) return (int64_t) o.expert_cache * (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             int64_t b = 0;
             for (const int64_t s : sized_slots) b += strata::core::ExpertCache::slot_stride(s, slot_guard);
@@ -8271,7 +8328,8 @@ int main(int argc, char** argv) {
                 --fake_fails;
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
-                ok = sized_slots.empty()
+                ok = layered ? xcache.open_layered(layer_count, layer_bytes, g.n_layers, g.n_expert, err)
+                    : sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
             }
@@ -8825,6 +8883,43 @@ int main(int argc, char** argv) {
     }
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+    if (vram_first && o.expert_cache > 0) {   // R27: the host hot tier takes the profile minus what the card admitted
+        std::vector<std::pair<int32_t, int32_t>> rest;
+        rest.reserve(profile.size());
+        for (const auto& pr : profile)
+            if (xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident) rest.push_back(pr);
+        arena_src.pin_hot(rest, (uint64_t) (o.hot_ram_gib * 1073741824.0));
+        std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
+    }
+    // A finite integration check of actual registered RAM, layer eligibility and GPU-visible addresses.
+    // Unset in production/performance runs; no model arithmetic changes.
+    if (o.hot_ram_gib > 0.0 && std::getenv("STRATA_TIER_PCIE_CHECK") != nullptr) {
+        int64_t registered = 0, eligible = 0, aliased = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            bool checked_bytes = false;
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                if (!arena_src.pinned(l, e)) continue;
+                ++registered;
+                if (arena_src.pcie_layer(l)) ++eligible;
+                const uint8_t* alias = arena_src.device_alias(l, e);
+                if (alias == nullptr) continue;
+                ++aliased;
+                if (!checked_bytes) {
+                    std::vector<uint8_t> observed((size_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                    if (cudaMemcpy(observed.data(), alias, observed.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(observed.data(), arena_src.ram_ptr(l, e), observed.size()) != 0) {
+                        std::fprintf(stderr, "strata: TIER_PCIE_CHECK GPU alias payload mismatch in layer %lld\n", (long long) l);
+                        return 1;
+                    }
+                    checked_bytes = true;
+                }
+            }
+        }
+        std::fprintf(stderr, "strata: TIER_PCIE_CHECK registered=%lld layer-eligible=%lld aliased=%lld\n",
+                     (long long) registered, (long long) eligible, (long long) aliased);
+        if (registered == 0 || registered != eligible || registered != aliased) return 1;
+    }
+
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -9523,6 +9618,7 @@ int main(int argc, char** argv) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
+        if (srcp == &arena_src) arena_src.set_vram_res(host_res.data());
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
