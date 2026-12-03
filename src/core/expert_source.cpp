@@ -19,6 +19,7 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -42,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <immintrin.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -58,6 +60,7 @@
 #include <mach/mach.h>   // host_statistics64: the available memory
 #endif
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -4741,6 +4744,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     if (k > (int64_t) d.jobs.size()) d.jobs.resize((size_t) k);
 
     d.src->begin_layer(d.layers, ids, k);
+    // R7: this path has nothing to interleave - one token, one batch - so it takes the old single-phase shape.
+    d.src->wait_layer();
 
     // Clause 1: rebuilt from `x_f` on EVERY call.  `x_f` is mapped pinned memory whose address never changes,
     // so anything cached against it would be layer 0's activation reused 48 times.
@@ -4904,7 +4909,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* v = std::getenv("STRATA_COLD_OVERLAP");
         return v == nullptr || v[0] == '\0' ? -1 : std::clamp(std::atoi(v), 0, 4);
     }();
-    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
+    d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->uses_read_ring() ? 1 :
+                                             d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
@@ -7426,4 +7432,840 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
+int64_t ArenaExpertSource::read_blob_raw(int64_t layer, int64_t expert, void* dst) {
+    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return -1;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx < 0 || idx >= blobs_) return -1;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    if (len == 0) return -1;
+    {   // R8b: the lookup, the copy and the touch hold `dc_mu_` TOGETHER, because the host thread's
+        // `dc_stage_admit` can evict this slot between the lookup and the copy - a memcpy out of a freed
+        // slot would hand the staging buffer torn bytes that reach the GPU as a plausible, wrong expert.
+        std::lock_guard<std::mutex> lk(dc_mu_);
+        if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) {
+            std::memcpy(dst, hot_arena_ + hot_slot_[(size_t) idx], (size_t) len);
+            { const int32_t ts = slot_of_off(hot_slot_[(size_t) idx]); if (ts >= 0) dc_touch_locked(ts); }
+            return (int64_t) len;
+        }
+    }
+    if (file_fd_ < 0 || file_map_ == nullptr) return -1;
+    const uint64_t off = lay.blob_offset(layer, expert);
+    if (off + len > file_map_bytes_) return -1;
+    // R13: O_DIRECT first (no page-cache alloc/copy/DONTNEED); buffered pread is the fallback arm.
+    if (direct_read_span(off, len, (uint8_t*) dst)) return (int64_t) len;
+    uint8_t* p = (uint8_t*) dst;
+    uint64_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(file_fd_, p + done, (size_t) (len - done), (off_t) (off + done));
+        if (r <= 0) return -1;
+        done += (uint64_t) r;
+    }
+    // R8.2: same page-cache argument as the ring reader - the staging buffer holds the bytes, the cache
+    // copy only fuels reclaim churn (see pf_worker).
+    ::posix_fadvise(file_fd_, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED);
+    return (int64_t) len;
+}
+
+// R5-fetch: read one whole blob into `dst`.  The hot tier memcpy's out of the locked arena; the file-backed
+// arena issues ONE sequential `pread`, which the drive serves at its full rate - against ~340 us of latency
+// per 4 KiB page fault when the pool walks the mapping instead (see `pin_hot`'s comment for the measurement).
+int64_t ArenaExpertSource::read_blob(int64_t layer, int64_t expert, void* dst) {
+    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return -1;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx < 0 || idx >= blobs_) return -1;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    if (len == 0) return -1;
+    if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) {
+        std::memcpy(dst, hot_arena_ + hot_slot_[(size_t) idx], (size_t) len);
+        ++prefetched_;
+        return (int64_t) len;
+    }
+    const int64_t r = read_blob_raw(layer, expert, dst);
+    if (r < 0) return -1;
+    ++prefetched_;
+    ++blob_stats_.disk;
+    blob_stats_.disk_bytes += (int64_t) len;
+    return r;
+}
+
+// R5-fetch: the persistent reader threads.  The protocol is ExpertPool's (pool.cpp): a worker counts itself
+// parked BEFORE its first wait so the host's publish below can never outrun a thread that is still leaving
+// the previous batch's claim loop - a stolen or double-claimed job would make `pf_done_` overshoot the batch
+// size and the host would wait forever.  R5b: the park is a BLOCKING condvar wait, not a spin - the readers
+// idle most of each layer (the pool computes), and spinning threads on the SMT siblings measurably slow the
+// compute workers down.
+void ArenaExpertSource::pf_worker() {
+    uint32_t seen = 0;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_);
+            pf_parked_.fetch_add(1, std::memory_order_acq_rel);   // arrive at the park before the first wait
+            pf_cv_.wait(lk, [&] { return pf_epoch_.load(std::memory_order_acquire) != seen ||
+                                         pf_stop_.load(std::memory_order_relaxed); });
+            pf_parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
+        }
+        if (pf_stop_.load(std::memory_order_acquire)) return;
+        seen = pf_epoch_.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint32_t i = pf_head_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= pf_njobs_.load(std::memory_order_acquire)) break;
+            const PfJob& j = pf_jobs_[(size_t) i];
+            // R13: the direct path first; the buffered pread + DONTNEED stays as the fallback arm.
+            bool ok = direct_read_span(j.off, j.len, j.dst);
+            if (!ok) {
+                uint64_t done = 0;
+                ok = true;
+                while (done < j.len) {
+                    const ssize_t r = ::pread(file_fd_, j.dst + done, (size_t) (j.len - done), (off_t) (j.off + done));
+                    if (r <= 0) { ok = false; break; }
+                    done += (uint64_t) r;
+                }
+                if (ok)
+                    // R8.2: **DROP THE PAGE-CACHE COPY IMMEDIATELY.**  A whole-blob `pread` leaves ~530 cached pages
+                    // behind, and on a 30 GiB box that already runs a 22 GiB mlocked tier there is no cache left to
+                    // hold them: the kernel allocates, clears, copies and then RECLAIMS every page of every miss.
+                    // perf during a diverse 300-token generation measured ~39% of the engine's CPU inside kernel
+                    // page-management on exactly this cycle.  The bytes the ring needed are in the ring; the cache
+                    // copy serves nobody (decode re-uses go through the LRU tier, prefill staging re-reads nothing).
+                    ::posix_fadvise(file_fd_, (off_t) j.off, (off_t) j.len, POSIX_FADV_DONTNEED);
+            }
+            pf_done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+// R5-fetch.  Called with a layer's routing ids before the pool sets up its jobs.  The misses of the layer
+// (what neither the hot tier nor a previous read can answer) are read WHOLE into the ring with `pf_workers_`
+// concurrent preads - the drive streams them back-to-back at its sequential rate while the host finishes
+// dispatching, instead of the drain faulting 4 KiB at a time and waiting on each page.  The ring is one
+// layer deep: the dispatch contract has the pool block until this layer's drain is done, so the slots are
+// free the next time this runs.  Blobs beyond the ring (more unique misses than slots - not reachable with
+// this model's k=10 (+shared) and MAXT=4, but never say never) fall back to one WILLNEED each.
+void ArenaExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
+    if (base_ == nullptr || ids == nullptr || k <= 0) return;
+    if (layer < 0 || layer >= strata::kernels::cpu::expert_layout().n_layers) return;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if ((int64_t) pf_seen_.size() != n_expert_) pf_seen_.assign((size_t) n_expert_, 0);
+    else std::fill(pf_seen_.begin(), pf_seen_.end(), (uint8_t) 0);
+    if (!pf_started_ && file_fd_ >= 0 && file_map_ != nullptr) {
+        // R7: the predictor is on by default; `STRATA_NO_PREDICT=1` is the A/B arm.
+        // R8: off by default (see pf_window_start); STRATA_PREDICT=1 turns it back on.
+        prefetch_predict_ = (std::getenv("STRATA_PREDICT") != nullptr);
+        ring_.assign(kRingSlots, {});
+        for (auto& r : ring_) r.resize((size_t) lay.max_blob + 512);
+        ring_of_.assign((size_t) blobs_, -1);
+        pf_jobs_.resize((size_t) kRingSlots * (size_t) kMaxChunks);
+        for (int i = 0; i < 10; ++i) pf_workers_.emplace_back([this] { pf_worker(); });
+        pf_started_ = true;
+        ex_on_ = std::getenv("STRATA_EARLY") != nullptr && dc_slots_ > 0 && direct_ok_;
+    }
+    if (!pf_started_) {
+        // resident arena or no file: nothing to fetch, but keep the dedupe+stats behaviour
+        return;
+    }
+    if (ex_on_) { ex_begin_layer(layer, ids, k); return; }   // E1
+    // R7: a new pass starts at layer 0, and the previous pass's ring is not valid any more.  Without this the
+    // `layer == ring_layer_` gate in `blob()` would serve a stale blob to anything that asks for the last
+    // decode layer's index (the prefill suffix of a KEEP request is the caller that can reach it).
+    if (layer == 0) {
+        ring_layer_ = -1;
+        pf_window_start();
+        la_win_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ring_layer_ = layer;
+    la_cur_.clear();
+    la_cur_layer_.store(layer, std::memory_order_release);
+    std::unique_lock<std::mutex> la_lk(la_mu_, std::defer_lock);
+    if (la_started_) la_lk.lock();
+    const uint32_t la_win = la_win_.load(std::memory_order_acquire);
+    if (la_started_ && !la_publish_.empty()) {   // LA2: copies that landed - now RAM-tier residents
+        for (const LaAdmit& a : la_publish_) {
+            if (a.dc < 0 || a.dc >= (int32_t) dc_slots_ || a.idx < 0 || a.idx >= (int64_t) hot_slot_.size()) continue;
+            if (dc_idx_[(size_t) a.dc] != (int32_t) a.idx || hot_slot_[(size_t) a.idx] >= 0) continue;   // re-evicted meanwhile
+            hot_slot_[(size_t) a.idx] = (int64_t) slot_off(a.dc);
+            ++la_admits_;
+        }
+        la_publish_.clear();
+    }
+    ring_waiting_ = false;
+    dc_admit_list_.clear();
+    int n = 0, njobs = 0;                  // n = blobs claimed, njobs = sub-reads published
+    int64_t miss_bytes = 0;
+    ++blob_stats_.calls;
+    for (int64_t i = 0; i < k && n < kRingSlots; ++i) {
+        const int64_t e = ids[i];
+        if (e < 0 || e >= n_expert_ || pf_seen_[(size_t) e]) continue;
+        pf_seen_[(size_t) e] = 1;
+        ++blob_stats_.entries;
+        const int64_t idx = layer * n_expert_ + e;
+        if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) {
+            // R8: a resident expert must not keep a stale ring claim from an earlier window - with the
+            // dynamic tier an expert CAN become resident between windows, and a stale `ring_of_` would both
+            // misroute it to pass 1 and (once the slot is reused by another layer) serve the WRONG BYTES.
+            ring_of_[(size_t) idx] = -1;
+            ++blob_stats_.hot_skips;
+            if (lru_base_ > 0 && (uint64_t) hot_slot_[(size_t) idx] >= lru_base_) ++lru_hits_;
+            continue;
+        }
+        if (vram_res_ != nullptr && vram_res_[idx] >= 0) {   // R27: the GPU has it in VRAM; never read it
+            ring_of_[(size_t) idx] = -1;
+            ++blob_stats_.hot_skips;
+            continue;
+        }
+        if (la_started_) {
+            // R27: the predictor already has this blob in (or on its way to) a lookahead slot
+            const int16_t ls = la_of_[(size_t) idx];
+            if (ls >= 0) {
+                LaSlot& q = la_slot_[ls];
+                const int st = q.state.load(std::memory_order_acquire);
+                if (q.idx == idx && q.layer == layer && q.win == la_win && st != 3 && st != 0) {
+                    ring_of_[(size_t) idx] = kRingSlots + ls;
+                    la_cur_.push_back(ls);
+                    ++la_stats_.used;
+                    if (st == 2) ++la_stats_.used_landed;
+                    pf_record_miss(idx);
+                    continue;
+                }
+            }
+        }
+        const uint64_t len = lay.blob_bytes(layer), off = lay.blob_offset(layer, e);
+        if (len == 0 || off + len > file_map_bytes_) continue;
+        const int slot = n++;
+        // R8: **THE RING READ LANDS DIRECTLY IN AN LRU SLOT.**  A miss is admitted to the tier before the
+        // read is issued, so the commit in `wait_layer` is one pointer publish - not a 2.2 MB copy per miss
+        // per layer.  The LRU epoch is stamped at allocation, so a later claim in the SAME begin_layer call
+        // can never evict an earlier one, and no victim can be a blob this window is still using.
+        uint8_t* dst = ring_[(size_t) slot].data();
+        if (dc_slots_ > 0) {
+            const int32_t dc = dc_alloc(idx);
+            if (dc >= 0) {
+                dst = hot_arena_ + slot_off(dc);
+                dc_admit_list_.push_back(((int64_t) dc << 32) | (int64_t) (uint32_t) idx);
+            } else {
+                ++dc_fallbacks_;   // every slot touched this window: legacy ring, no admission
+            }
+        }
+        // kSplit 1 must be exactly one read of the whole blob - `kChunk` only caps the SPLIT case.  Getting
+        // this wrong left the engine issuing five 512 KiB reads per blob, which measured 8.5 tok/s against
+        // 10.7 for the whole-blob form.
+        const int ksplit = kSplit();
+        const uint64_t step = ksplit <= 1 ? len
+                              : std::min<uint64_t>(kChunk, (len + (uint64_t) ksplit - 1) / (uint64_t) ksplit);
+        for (uint64_t at = 0; at < len && njobs < kRingSlots * kMaxChunks; at += step) {
+            const uint64_t n = std::min<uint64_t>(step, len - at);
+            pf_jobs_[(size_t) njobs++] = {dst + at, off + at, n};
+        }
+        ring_of_[(size_t) idx] = slot;
+        pf_record_miss(idx);
+        miss_bytes += (int64_t) len;
+    }
+    if (njobs == 0) return;
+    // The rest: entries that are NOT resident and did NOT get a ring slot - i.e. a layer whose distinct
+    // non-resident experts exceed `kRingSlots`.  They get one whole-blob WILLNEED each.
+    //
+    // **R7: THE HOT-TIER GUARD BELOW IS THE FIX FOR A 6.4x READ AMPLIFICATION.**  `pf_seen_[e]` is set to 1
+    // for EVERY deduped id above, hot ones included, so this loop walked all of them; the only filter was
+    // `ring_of_[idx] >= 0`, and a HOT expert never got a ring slot, so its test passed and the engine asked
+    // the kernel to read it off the SSD into the page cache.  Measured on the IQ3_XXS pack, `--hot-ram-gib
+    // 12`, one 150-token generation: 2,880 begin_layer calls, 67,748 ids seen, 52,741 hot-skipped, **96,231
+    // blobs fetched** - against the 15,007 that were actually missed.  The 81,224 extra blobs were 176.8 GB
+    // of readahead for experts already resident in RAM, and they were the whole of the decode time (209.4 GB
+    // in 62.5 s = 3.35 GB/s, exactly the window time).  A resident expert must not be re-read from the drive,
+    // whatever the reason.
+    for (int64_t i = 0; i < k; ++i) {
+        const int64_t e = ids[i];
+        if (e < 0 || e >= n_expert_ || !pf_seen_[(size_t) e]) continue;
+        pf_seen_[(size_t) e] = 2;       // mark as handled; ring_of_ decides who is actually served
+        const int64_t idx = layer * n_expert_ + e;
+        if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) continue;   // RESIDENT: nothing to read, ever
+        if (vram_res_ != nullptr && vram_res_[idx] >= 0) continue;          // R27: VRAM-resident likewise
+        if (ring_of_[(size_t) idx] >= 0) continue;
+        const uint64_t len = lay.blob_bytes(layer), off = lay.blob_offset(layer, e);
+        if (len == 0 || off + len > file_map_bytes_) continue;
+        ::posix_fadvise(file_fd_, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
+        ++prefetched_;
+        ++blob_stats_.disk;
+        blob_stats_.disk_bytes += (int64_t) len;
+        pf_record_miss(idx);
+    }
+    // publish the batch; the WAIT is now `wait_layer`, so the caller can put the hot tier's own expert work in
+    // front of it.  The parked-count barrier (ExpertPool's protocol) guarantees every reader thread is parked
+    // before head_/done_/njobs_ are reset, so no thread can touch the previous batch's state while it is
+    // republished.  `pf_njobs_` is published together with `pf_pending_`, and `ring_pending` reads that flag,
+    // so no entry can be observed as "still coming" after its bytes have landed.
+    while (pf_parked_.load(std::memory_order_acquire) != (uint32_t) pf_workers_.size()) _mm_pause();
+    pf_head_.store(0, std::memory_order_relaxed);
+    pf_done_.store(0, std::memory_order_relaxed);
+    pf_jobs_active_ = njobs;
+    pf_njobs_.store((uint32_t) njobs, std::memory_order_release);
+    pf_epoch_.fetch_add(1, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(pf_mu_); pf_cv_.notify_all(); }
+    blob_stats_.disk += n;
+    blob_stats_.disk_bytes += miss_bytes;
+    ring_waiting_ = true;
+}
+
+// R7: warm the page cache for a layer's whole expert set.  Prefill calls this once per layer, with the
+// experts it is about to stage, before the first staging read.  See the header for why: prefill is QD1 and
+// measured 0.67 GB/s on a 33k-token prompt, i.e. it was latency-bound exactly like decode was.
+void ArenaExpertSource::prefetch(int64_t layer, const int32_t* experts, int64_t n) {
+    if (file_fd_ < 0 || file_map_ == nullptr || experts == nullptr || n <= 0) return;
+    if (layer < 0 || layer >= strata::kernels::cpu::expert_layout().n_layers) return;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer);
+    if (len == 0) return;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const int64_t idx = layer * n_expert_ + e;
+        if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) continue;   // the tier answers it from RAM
+        const uint64_t off = lay.blob_offset(layer, e);
+        if (off + len > file_map_bytes_) continue;
+        ::posix_fadvise(file_fd_, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
+        ++prefetched_;
+    }
+}
+
+// R7: the blocking half of `begin_layer`.  Same wait the old single-phase form did inline.
+// R7: a new verify window.  Score the previous window as a predictor of this one, then (optionally) ask the
+// kernel to start reading the predicted set NOW, so the per-layer `pread` finds it in the page cache instead of
+// paying the drive's QD1 latency 48 times.
+//
+// WHY THIS IS THE RIGHT LEVER.  Measured on this box's SNV2S1000G: one 2.08 MB random read costs **2.82 ms**
+// (740 MB/s) at QD1, and the same read at QD2+ costs 0.06 ms once the page is resident.  The engine needs ~1-2
+// such reads per layer and there are 48 layers, so the drive's LATENCY - not its bandwidth - sets the floor:
+// 48 x 2.9 ms = 139 ms per window.  `POSIX_FADV_WILLNEED` on the predicted blobs moves that work to the start
+// of the window where it can run at full queue depth beside the CPU, and the 106-odd syscalls cost microseconds.
+void ArenaExpertSource::pf_window_start() {
+    ++window_epoch_;
+    // R8.1: decay the frequency counts.  Half-life = one window: a blob hit last window keeps most of its
+    // credit, a blob untouched for eight windows has none, and the tier follows the workload as it moves.
+    // ~10,840 shifts per window - noise.
+    for (size_t i = 0; i < dc_count_.size(); ++i) dc_count_[i] >>= 1;
+    // R8: the fadvise predictor is OFF by default now.  With the LRU tier, a blob that misses again is
+    // ADMITTED (the ring reads it into a tier slot), so warming its page cache with WILLNEED only duplicates
+    // the read - and on a cold page cache each call costs ~2 ms of synchronous kernel work, which at ~1,600
+    // misses per adapting window was seconds per window of pure syscall.  STRATA_PREDICT=1 restores the R7
+    // behaviour for A/B.
+    if (window_epoch_ > 1 && prefetch_predict_ && file_fd_ >= 0) {
+        for (const int32_t idx : last_misses_) {
+            if (idx < 0 || idx >= blobs_) continue;
+            const int64_t l = idx / n_expert_, e = idx % n_expert_;
+            if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) continue;
+            const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+            const uint64_t off = lay.blob_offset(l, e), len = lay.blob_bytes(l);
+            if (len == 0 || off + len > file_map_bytes_) continue;
+            ::posix_fadvise(file_fd_, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
+            ++blob_stats_.win_prefetched;
+        }
+    }
+    last_misses_.swap(cur_misses_);
+    cur_misses_.clear();
+}
+
+void ArenaExpertSource::pf_record_miss(int64_t idx) {
+    if (idx < 0 || idx >= blobs_) return;
+    if (miss_epoch_.size() != (size_t) blobs_) miss_epoch_.assign((size_t) blobs_, 0);
+    if (miss_epoch_[(size_t) idx] == window_epoch_) return;              // already recorded this window
+    if (miss_epoch_[(size_t) idx] == window_epoch_ - 1) ++blob_stats_.win_repeat;
+    miss_epoch_[(size_t) idx] = window_epoch_;
+    cur_misses_.push_back((int32_t) idx);
+    ++blob_stats_.win_misses;
+}
+
+void ArenaExpertSource::wait_layer() {
+    if (ex_on_) { ex_wait_layer(); return; }   // E1
+    if (ring_waiting_) {
+        const int n = pf_jobs_active_;
+        while (pf_done_.load(std::memory_order_acquire) != (uint32_t) n) _mm_pause();
+        prefetched_ += n;
+        ring_waiting_ = false;
+    }
+    if (!la_cur_.empty()) {
+        // R27: the lookahead reads this layer is using; most have landed already
+        const auto t0 = std::chrono::steady_clock::now();
+        const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+        for (const int s : la_cur_) {
+            LaSlot& q = la_slot_[s];
+            int st;
+            while ((st = q.state.load(std::memory_order_acquire)) == 1) _mm_pause();
+            if (st == 3) {   // the read failed: do it here, synchronously, into the same slot
+                const int64_t l = q.idx / n_expert_, e = q.idx % n_expert_;
+                uint8_t* dst = la_buf_[(size_t) s].data();
+                const uint64_t off = lay.blob_offset(l, e), len = lay.blob_bytes(l);
+                uint64_t done = 0;
+                while (done < len) {
+                    const ssize_t r = ::pread(file_fd_, dst + done, (size_t) (len - done), (off_t) (off + done));
+                    if (r <= 0) break;
+                    done += (uint64_t) r;
+                }
+                q.state.store(2, std::memory_order_release);
+            }
+        }
+        la_stats_.late_spin_us += (int64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        static const bool la_admit = std::getenv("STRATA_LA_NOADMIT") == nullptr;
+        if (la_admit && dc_slots_ > 0) {
+            std::vector<LaAdmit> adm;
+            for (const int s : la_cur_) {
+                LaSlot& q = la_slot_[s];
+                if (q.state.load(std::memory_order_acquire) != 2) continue;
+                if (!hot_slot_.empty() && hot_slot_[(size_t) q.idx] >= 0) continue;
+                const int32_t dc = dc_alloc(q.idx);   // host thread, same epoch rules as a ring miss
+                if (dc < 0) continue;
+                q.state.store(4, std::memory_order_release);
+                adm.push_back({s, dc, q.idx});
+            }
+            if (!adm.empty()) {
+                { std::lock_guard<std::mutex> lk(la_mu_); la_admit_q_.insert(la_admit_q_.end(), adm.begin(), adm.end()); }
+                la_io_cv_.notify_all();
+            }
+        }
+    }
+    // R8: commit this layer's admissions.  The reads are confirmed landed, so publishing the slot offsets
+    // now turns every one of them into a RAM hit for the rest of the session - and every `blob()` after
+    // this point (the pass-1 dispatch) serves the tier copy, never the ring.
+    if (!dc_admit_list_.empty()) {
+        for (const int64_t v : dc_admit_list_) {
+            const int32_t s = (int32_t) ((uint64_t) v >> 32);
+            const int64_t idx = (int64_t) (int32_t) ((uint64_t) v & 0xffffffffu);
+            if (s < 0 || s >= (int32_t) dc_slots_ || idx < 0 || idx >= (int64_t) hot_slot_.size()) continue;
+            hot_slot_[(size_t) idx] = (int64_t) slot_off(s);
+            ++dc_admits_;
+        }
+        dc_admit_list_.clear();
+    }
+}
+
+// R7: is `(layer, expert)`'s blob one of the reads this layer submitted to the ring?
+//
+// **THIS MUST NOT TEST `ring_waiting_`.**  That flag means "wait_layer has not run yet", and it is cleared
+// *between* dispatch pass 0 and pass 1 - so a version of this predicate that checked it made every pass-1
+// entry look like a pass-0 entry, pass 1 skipped all of them, and **~19% of this model's expert
+// contributions were silently dropped**: measured on the IQ3_XXS pack, 97 windows, 78,855 routed ids,
+// 63,930 blob() calls - exactly the hot-tier count, i.e. not one miss was ever dispatched.  The model still
+// produced fluent English, which is precisely why it had to be found in the counters rather than in the
+// output; it is also the likely source of the capability eval's arithmetic misses.  A blob is "pending"
+// when it was claimed for THIS layer, whatever stage of the two-pass handoff it is at.
+bool ArenaExpertSource::ring_pending(int64_t layer, int64_t expert) const {
+    if (layer != ring_layer_) return false;
+    if (expert < 0 || expert >= n_expert_) return false;
+    if (ex_on_) {   // E1: marked by this call's begin_layer; stays set through pass 1 (after the commit)
+        const int64_t i = layer * n_expert_ + expert;
+        return i >= 0 && i < blobs_ && (int64_t) ring_of_.size() == blobs_ && ring_of_[(size_t) i] == kExPend;
+    }
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx < 0 || idx >= blobs_ || (int64_t) ring_of_.size() != blobs_) return false;
+    return ring_of_[(size_t) idx] >= 0;
+}
+
+}  // namespace strata::core
+
+// ================================================================================================================
+// R27: cross-layer LOOKAHEAD prefetch.  See the header.  Three moving parts:
+//   * `lookahead(L, x)` (host thread, right after begin_layer(L)) copies layer L's router input into a mailbox;
+//   * the predictor thread runs router(L+1) . x on the CPU (AVX-512 BF16), takes the union of each position's
+//     top-k, and claims an LA slot + queues a read for every predicted blob the host tier does not hold;
+//   * reader threads pull the queue FIFO and pread (O_DIRECT) straight into the slot.
+// `begin_layer(L+1)` then serves any miss whose blob is in a slot for (L+1, this window) from that slot instead
+// of issuing a read, and `wait_layer` waits only for those slots still in flight.  Slots are never reused while
+// they belong to the current layer or a later one of the current window.
+// ================================================================================================================
+namespace strata::core {
+
+void ArenaExpertSource::set_router_host(std::vector<uint16_t> w, int64_t n_layers, int64_t n_embd) {
+    if (std::getenv("STRATA_LA") == nullptr) return;   // R27: measured a net loss (21% precision); opt-in
+    if ((int64_t) w.size() != n_layers * n_expert_ * n_embd || n_embd % 32 != 0) return;
+    la_router_ = std::move(w);
+    la_layers_ = n_layers;
+    la_n_embd_ = n_embd;
+    if (const char* e = std::getenv("STRATA_LA_K")) la_k_ = std::max(1, std::min(64, std::atoi(e)));
+    if (const char* e = std::getenv("STRATA_LA_DEPTH")) la_depth_ = std::max(1, std::min(4, std::atoi(e)));
+}
+
+void ArenaExpertSource::la_start() {
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    la_buf_.assign(kLaSlots, {});
+    for (auto& b : la_buf_) b.resize((size_t) lay.max_blob + 512);
+    la_slot_.reset(new LaSlot[kLaSlots]);
+    la_of_.assign((size_t) blobs_, (int16_t) -1);
+    int readers = 6;
+    if (const char* e = std::getenv("STRATA_LA_READERS")) readers = std::max(1, std::min(32, std::atoi(e)));
+    la_threads_.emplace_back([this] { la_predictor(); });
+    for (int i = 0; i < readers; ++i) la_threads_.emplace_back([this] { la_reader(); });
+    la_started_ = true;
+    std::fprintf(stderr, "strata: R27 lookahead prefetch on (k=%d, depth %d, %d readers, %d slots)\n", la_k_, la_depth_, readers, kLaSlots);
+}
+
+void ArenaExpertSource::lookahead(int64_t layer, const float* x_f, int64_t n_tok, int64_t n_embd) {
+    if (la_router_.empty() || x_f == nullptr || n_tok <= 0 || n_embd != la_n_embd_) return;
+    if (layer + 1 >= la_layers_ || !pf_started_ || !direct_ok_) return;
+    if (!la_started_) la_start();
+    {
+        std::lock_guard<std::mutex> lk(la_mu_);
+        la_x_.assign(x_f, x_f + n_tok * n_embd);
+        la_req_layer_ = layer;
+        la_req_ntok_ = n_tok;
+        la_req_ = true;
+    }
+    la_cv_.notify_one();
+}
+
+__attribute__((target("avx512f,avx512bw,avx512bf16")))
+static void la_router_logits(const uint16_t* w, const uint16_t* xb, int64_t n_tok, int64_t n_embd, int64_t n_exp,
+                             float* out) {
+    // out[t * n_exp + e] = sum_i w[e][i] * x[t][i]
+    for (int64_t e = 0; e < n_exp; ++e) {
+        const uint16_t* we = w + e * n_embd;
+        __m512 acc[16];
+        for (int64_t t = 0; t < n_tok; ++t) acc[t] = _mm512_setzero_ps();
+        for (int64_t i = 0; i < n_embd; i += 32) {
+            const __m512bh a = (__m512bh) _mm512_loadu_si512((const void*) (we + i));
+            for (int64_t t = 0; t < n_tok; ++t)
+                acc[t] = _mm512_dpbf16_ps(acc[t], a, (__m512bh) _mm512_loadu_si512((const void*) (xb + t * n_embd + i)));
+        }
+        for (int64_t t = 0; t < n_tok; ++t) out[t * n_exp + e] = _mm512_reduce_add_ps(acc[t]);
+    }
+}
+
+void ArenaExpertSource::la_predictor() {
+    std::vector<float> x;
+    std::vector<uint16_t> xb;
+    std::vector<float> logits;
+    std::vector<int> order((size_t) n_expert_);
+    std::vector<uint8_t> want((size_t) n_expert_);
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    for (;;) {
+        int64_t layer, n_tok;
+        {
+            std::unique_lock<std::mutex> lk(la_mu_);
+            la_cv_.wait(lk, [&] { return la_req_ || la_stop_; });
+            if (la_stop_) return;
+            x.swap(la_x_);
+            layer = la_req_layer_;
+            n_tok = std::min<int64_t>(la_req_ntok_, 16);
+            la_req_ = false;
+        }
+        const int64_t N = la_n_embd_;
+        xb.resize((size_t) (n_tok * N));
+        for (int64_t i = 0; i < n_tok * N; ++i) {   // f32 -> bf16, round to nearest even (the GPU router's input)
+            uint32_t u;
+            std::memcpy(&u, &x[(size_t) i], 4);
+            u += 0x7fffu + ((u >> 16) & 1u);
+            xb[(size_t) i] = (uint16_t) (u >> 16);
+        }
+        for (int64_t tgt = layer + 1; tgt <= layer + la_depth_ && tgt < la_layers_; ++tgt) {
+        logits.resize((size_t) (n_tok * n_expert_));
+        la_router_logits(la_router_.data() + (size_t) tgt * (size_t) n_expert_ * (size_t) N, xb.data(), n_tok, N,
+                         n_expert_, logits.data());
+        std::fill(want.begin(), want.end(), (uint8_t) 0);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float* lg = logits.data() + t * n_expert_;
+            for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int) e;
+            const int k = (int) std::min<int64_t>(la_k_, n_expert_);
+            std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                              [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+            for (int i = 0; i < k; ++i) want[(size_t) order[(size_t) i]] = 1;
+        }
+        const uint64_t len = lay.blob_bytes(tgt);
+        int queued = 0;
+        {
+            std::lock_guard<std::mutex> lk(la_mu_);
+            const int64_t cur = la_cur_layer_.load(std::memory_order_acquire);
+            const uint32_t win = la_win_.load(std::memory_order_acquire);
+            if (cur >= tgt) continue;   // too late: the host is already on (or past) the target layer
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                if (!want[(size_t) e]) continue;
+                const int64_t idx = tgt * n_expert_ + e;
+                la_pred_.fetch_add(1, std::memory_order_relaxed);
+                if (!hot_slot_.empty() && hot_slot_[(size_t) idx] >= 0) continue;
+                if (vram_res_ != nullptr && vram_res_[idx] >= 0) continue;
+                const uint64_t off = lay.blob_offset(tgt, e);
+                if (len == 0 || off + len > file_map_bytes_) continue;
+                const int16_t have = la_of_[(size_t) idx];
+                if (have >= 0) {
+                    LaSlot& h = la_slot_[have];
+                    if (h.idx == idx && h.win == win && h.layer == tgt && h.state.load() != 3) continue;
+                }
+                int s = -1;
+                for (int j = 0; j < kLaSlots; ++j) {
+                    const int c = (la_rr_ + j) % kLaSlots;
+                    LaSlot& q = la_slot_[c];
+                    { const int qs = q.state.load(std::memory_order_acquire); if (qs == 1 || qs == 4) continue; }
+                    if (q.idx >= 0 && q.win == win && q.layer >= cur) continue;
+                    s = c;
+                    break;
+                }
+                if (s < 0) break;
+                la_rr_ = (s + 1) % kLaSlots;
+                LaSlot& q = la_slot_[s];
+                if (q.idx >= 0 && la_of_[(size_t) q.idx] == s) la_of_[(size_t) q.idx] = -1;
+                q.idx = idx;
+                q.layer = tgt;
+                q.win = win;
+                q.state.store(1, std::memory_order_release);
+                la_of_[(size_t) idx] = (int16_t) s;
+                la_io_q_.push_back(s);
+                ++queued;
+            }
+        }
+        if (queued) {
+            la_issued_.fetch_add(queued, std::memory_order_relaxed);
+            la_io_cv_.notify_all();
+        }
+        }
+    }
+}
+
+void ArenaExpertSource::la_reader() {
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    for (;;) {
+        int s = -1;
+        int64_t idx = -1;
+        LaAdmit job{-1, -1, -1};
+        {
+            std::unique_lock<std::mutex> lk(la_mu_);
+            la_io_cv_.wait(lk, [&] { return !la_io_q_.empty() || !la_admit_q_.empty() || la_stop_; });
+            if (la_stop_) return;
+            if (la_io_q_.empty()) {
+                job = la_admit_q_.back();
+                la_admit_q_.pop_back();
+            } else {
+                s = la_io_q_.front();
+                la_io_q_.erase(la_io_q_.begin());
+                idx = la_slot_[s].idx;
+            }
+        }
+        if (job.ls >= 0) {   // LA2: copy a used lookahead blob into its LRU slot
+            const int64_t l = job.idx / n_expert_;
+            std::memcpy(hot_arena_ + slot_off(job.dc), la_buf_[(size_t) job.ls].data(), lay.blob_bytes(l));
+            la_slot_[job.ls].state.store(2, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(la_mu_);
+            la_publish_.push_back(job);
+            continue;
+        }
+        if (s < 0 || idx < 0) continue;
+        const int64_t l = idx / n_expert_, e = idx % n_expert_;
+        const bool ok = direct_read_span(lay.blob_offset(l, e), lay.blob_bytes(l), la_buf_[(size_t) s].data());
+        la_slot_[s].state.store(ok ? 2 : 3, std::memory_order_release);
+    }
+}
+
+}  // namespace strata::core
+
+// ================================================================================================================
+// E1: EARLY ISSUE.  See the header.  Lock order: ex_mu_ -> dc_mu_ (dc_alloc / dc_touch) -> ejq_mu_.
+// ================================================================================================================
+namespace strata::core {
+
+void ArenaExpertSource::ex_start() {
+    ej_.reset(new EJob[kEJobs]);
+    ej_free_.clear();
+    for (int i = kEJobs - 1; i >= 0; --i) ej_free_.push_back(i);
+    ej_of_.assign((size_t) blobs_, (int16_t) -1);
+    int readers = 10;
+    if (const char* e = std::getenv("STRATA_EARLY_READERS")) readers = std::max(1, std::min(32, std::atoi(e)));
+    for (int i = 0; i < readers; ++i) ej_thr_.emplace_back([this] { ex_reader(); });
+    ex_started_ = true;
+    std::fprintf(stderr, "strata: E1 early issue on (%d readers, %d jobs)\n", readers, kEJobs);
+}
+
+void ArenaExpertSource::ex_reader() {
+    for (;;) {
+        int j;
+        {
+            std::unique_lock<std::mutex> lk(ejq_mu_);
+            ejq_cv_.wait(lk, [&] { return !ejq_.empty() || ejq_stop_; });
+            if (ejq_stop_) return;
+            j = ejq_.front();
+            ejq_.pop_front();
+        }
+        // E1c: the queue holds (job << 4 | chunk); a blob is split into ex_chunks() reads issued side by side (a lone
+        // 2 MB read is ~1 ms at QD1 on this drive, ~4.2 GB/s only with depth); the last chunk completes the job
+        const int c = j & 15;
+        j >>= 4;
+        EJob& q = ej_[(size_t) j];
+        const int nc = ex_chunks();
+        const uint64_t step = ((q.len + (uint64_t) nc - 1) / (uint64_t) nc + 4095) & ~4095ull;
+        const uint64_t at = (uint64_t) c * step;
+        bool ok = true;
+        if (at < q.len) ok = direct_read_span(q.off + at, std::min<uint64_t>(step, q.len - at), q.dst + at);
+        if (!ok) q.bad.store(1, std::memory_order_relaxed);
+        if (q.left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            q.st.store(q.bad.load(std::memory_order_relaxed) ? 3 : 2, std::memory_order_release);
+    }
+}
+
+// a job for blob (layer, e): the existing one, or a new read into a fresh LRU slot; -1 when no slot/job is free
+int ArenaExpertSource::ex_claim_locked(int64_t layer, int64_t e, bool* fresh) {
+    const int64_t idx = layer * n_expert_ + e;
+    *fresh = false;
+    if (ej_of_[(size_t) idx] >= 0) return ej_of_[(size_t) idx];
+    if (ej_free_.empty() || dc_slots_ <= 0) return -1;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t len = lay.blob_bytes(layer), off = lay.blob_offset(layer, e);
+    if (len == 0 || off + len > file_map_bytes_) return -1;
+    const int32_t dc = dc_alloc(idx);
+    if (dc < 0) return -1;
+    const int j = ej_free_.back();
+    ej_free_.pop_back();
+    EJob& q = ej_[(size_t) j];
+    q.dst = hot_arena_ + slot_off(dc);
+    q.off = off;
+    q.len = len;
+    q.idx = idx;
+    q.dc = dc;
+    const int nc = ex_chunks();
+    q.left.store(nc, std::memory_order_relaxed);
+    q.bad.store(0, std::memory_order_relaxed);
+    q.st.store(1, std::memory_order_release);
+    ej_of_[(size_t) idx] = (int16_t) j;
+    {
+        std::lock_guard<std::mutex> lk(ejq_mu_);
+        for (int c = 0; c < nc; ++c) ejq_.push_back((j << 4) | c);
+    }
+    if (nc > 1) ejq_cv_.notify_all(); else ejq_cv_.notify_one();
+    *fresh = true;
+    return j;
+}
+
+// commit every outstanding job (a window that ended early, or an issue for a call that never came)
+void ArenaExpertSource::ex_drain_locked() {
+    for (int j = 0; j < kEJobs; ++j) {
+        EJob& q = ej_[(size_t) j];
+        int st = q.st.load(std::memory_order_acquire);
+        if (st == 0) continue;
+        while ((st = q.st.load(std::memory_order_acquire)) == 1) _mm_pause();
+        if (st == 2 && q.idx >= 0 && dc_idx_[(size_t) q.dc] == (int32_t) q.idx) hot_slot_[(size_t) q.idx] = (int64_t) slot_off(q.dc);
+        if (q.idx >= 0) ej_of_[(size_t) q.idx] = -1;
+        q.idx = -1;
+        q.st.store(0, std::memory_order_release);
+        ej_free_.push_back(j);
+    }
+}
+
+void ArenaExpertSource::early_issue(int64_t layer, const int32_t* ids, int64_t k) {
+    if (!ex_on_ || !ex_started_ || ids == nullptr || k <= 0) return;
+    if (layer < 0 || layer >= strata::kernels::cpu::expert_layout().n_layers) return;
+    std::lock_guard<std::mutex> lk(ex_mu_);
+    int32_t miss[128];
+    int nm = 0;
+    for (int64_t i = 0; i < k && i < 128; ++i) {
+        const int64_t e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        bool dup = false;
+        for (int64_t j = 0; j < i; ++j) if (ids[j] == e) { dup = true; break; }
+        if (dup) continue;
+        const int64_t idx = layer * n_expert_ + e;
+        if (hot_slot_[(size_t) idx] >= 0) {   // touch first: none of this call's hits may be evicted for its misses
+            const int32_t ts = slot_of_off(hot_slot_[(size_t) idx]);
+            if (ts >= 0) dc_touch(ts);
+            continue;
+        }
+        if (vram_res_ != nullptr && vram_res_[idx] >= 0) continue;
+        miss[nm++] = (int32_t) e;
+    }
+    for (int i = 0; i < nm; ++i) {
+        bool fresh = false;
+        ex_claim_locked(layer, miss[i], &fresh);
+        if (fresh) ex_early_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ArenaExpertSource::ex_begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!ex_started_) ex_start();
+    std::lock_guard<std::mutex> lk(ex_mu_);
+    if (layer == 0 && ring_layer_ != 0) {     // the window's first call (group B's layer 0 is not a new window)
+        ex_drain_locked();
+        pf_window_start();
+        la_win_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ring_layer_ = layer;
+    ex_cur_.clear();
+    ++blob_stats_.calls;
+    int32_t miss[128];
+    int nm = 0;
+    for (int64_t i = 0; i < k && i < 128; ++i) {
+        const int64_t e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        bool dup = false;
+        for (int64_t j = 0; j < i; ++j) if (ids[j] == e) { dup = true; break; }
+        if (dup) continue;
+        ++blob_stats_.entries;
+        const int64_t idx = layer * n_expert_ + e;
+        ring_of_[(size_t) idx] = -1;
+        if (hot_slot_[(size_t) idx] >= 0) {
+            ++blob_stats_.hot_skips;
+            if (lru_base_ > 0 && (uint64_t) hot_slot_[(size_t) idx] >= lru_base_) ++lru_hits_;
+            const int32_t ts = slot_of_off(hot_slot_[(size_t) idx]);
+            if (ts >= 0) dc_touch(ts);
+            continue;
+        }
+        if (vram_res_ != nullptr && vram_res_[idx] >= 0) { ++blob_stats_.hot_skips; continue; }
+        miss[nm++] = (int32_t) e;
+    }
+    int nring = 0;
+    for (int i = 0; i < nm; ++i) {
+        const int64_t e = miss[i], idx = layer * n_expert_ + e;
+        bool fresh = false;
+        const int j = ex_claim_locked(layer, e, &fresh);
+        pf_record_miss(idx);
+        ++blob_stats_.disk;
+        blob_stats_.disk_bytes += (int64_t) lay.blob_bytes(layer);
+        if (j >= 0) {
+            if (!fresh) {
+                ex_early_used_.fetch_add(1, std::memory_order_relaxed);
+                if (ej_[(size_t) j].st.load(std::memory_order_acquire) == 2) ex_early_landed_.fetch_add(1, std::memory_order_relaxed);
+            }
+            bool have = false;
+            for (const int c : ex_cur_) if (c == j) { have = true; break; }
+            if (!have) ex_cur_.push_back(j);
+            ring_of_[(size_t) idx] = kExPend;
+            continue;
+        }
+        // no slot or job: the legacy ring slot, read synchronously (rare: every slot is this window's)
+        if (nring >= kRingSlots) continue;
+        const int r = nring++;
+        if (direct_read_span(lay.blob_offset(layer, e), lay.blob_bytes(layer), ring_[(size_t) r].data())) {
+            ring_of_[(size_t) idx] = r;
+            ++dc_fallbacks_;
+        }
+    }
+}
+
+void ArenaExpertSource::ex_wait_layer() {
+    if (ex_cur_.empty()) return;
+    for (const int j : ex_cur_) {
+        EJob& q = ej_[(size_t) j];
+        int st;
+        while ((st = q.st.load(std::memory_order_acquire)) == 1) _mm_pause();
+        if (st == 3) {   // the direct read failed: buffered, synchronously, into the same slot
+            uint64_t done = 0;
+            while (done < q.len) {
+                const ssize_t r = ::pread(file_fd_, q.dst + done, (size_t) (q.len - done), (off_t) (q.off + done));
+                if (r <= 0) break;
+                done += (uint64_t) r;
+            }
+            q.st.store(2, std::memory_order_release);
+        }
+    }
+    std::lock_guard<std::mutex> lk(ex_mu_);
+    for (const int j : ex_cur_) {
+        EJob& q = ej_[(size_t) j];
+        if (q.idx < 0) continue;
+        hot_slot_[(size_t) q.idx] = (int64_t) slot_off(q.dc);
+        ++dc_admits_;
+        ej_of_[(size_t) q.idx] = -1;
+        q.idx = -1;
+        q.st.store(0, std::memory_order_release);
+        ej_free_.push_back(j);
+    }
+    ex_cur_.clear();
+}
+
+}  // namespace strata::core
+
+namespace strata::core {
 }  // namespace strata::core
