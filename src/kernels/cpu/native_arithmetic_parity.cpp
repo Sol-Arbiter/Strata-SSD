@@ -3,6 +3,7 @@
 // Synthetic packed blocks only: no GPU, model download or private fixtures.
 #include "ggml.h"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include <cmath>
 #include <cstdio>
@@ -101,6 +102,54 @@ bool check_format(int gu, int down, int ff, bool folded = false) {
                 }
             }
         }
+        // The retained fused pool must honor the same arithmetic policy and per-job format as the two-phase pool.
+        // Q2_0 uses the production 2560/640 geometry, covered separately by pool_tasks_test.
+        // Keep this chained fixture finite: the random K-quant codes at amplitude 3 can overflow FP16
+        // activation scales after SwiGLU. The separate gate/down comparisons above still cover that amplitude.
+        if (gu != 42 && down != 42 && amplitude < 1.f) {
+            for (auto arithmetic : {cpu::NativeArithmetic::Default, cpu::NativeArithmetic::WindowInvariant}) {
+                std::vector<cpu::ExpertJobMulti> jobs(3);
+                std::vector<std::vector<float>> actual(3, std::vector<float>(width * hidden));
+                std::vector<std::vector<float>> expected = actual;
+                for (int e = 0; e < 3; ++e) {
+                    auto& job = jobs[e];
+                    job.blob = blob.data(); job.fmt = &fmt;
+                    job.nt = e == 0 ? 1 : e == 1 ? 4 : width;
+                    for (int t = 0; t < job.nt; ++t) {
+                        job.nact[t] = ap[t];
+                        job.out[t] = actual[e].data() + t * hidden;
+                    }
+                    if (arithmetic == cpu::NativeArithmetic::WindowInvariant)
+                        cpu::native_gu_rows_invariant(fmt, blob.data(), ap, job.nt, gp, 0, ff);
+                    else
+                        cpu::native_gu_rows(fmt, blob.data(), ap, job.nt, gp, 0, ff);
+                    for (int t = 0; t < job.nt; ++t)
+                        cpu::native_quant_h(fmt, gates[t].data(), hq[t].data());
+                    if (arithmetic == cpu::NativeArithmetic::WindowInvariant)
+                        cpu::native_down_rows_invariant(fmt, blob.data(), hp, job.nt, dp, 0, hidden);
+                    else
+                        cpu::native_down_rows(fmt, blob.data(), hp, job.nt, dp, 0, hidden);
+                    for (int t = 0; t < job.nt; ++t)
+                        std::memcpy(expected[e].data() + t * hidden, downs[t].data(), hidden * sizeof(float));
+                }
+                for (int tasks : {0, 41}) {
+                    cpu::ExpertPool pool(3, false, true, cpu::PoolAffinity::All, tasks);
+                    pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size(), arithmetic);
+                    for (size_t e = 0; e < jobs.size(); ++e)
+                        if (!equal(actual[e], expected[e])) {
+                            std::fprintf(stderr, "pool arithmetic mismatch: gu=%d down=%d ff=%d policy=%d tasks=%d\n",
+                                         gu, down, ff, (int) arithmetic, tasks);
+                            for (size_t i = 0; i < actual[e].size(); ++i)
+                                if (!std::isfinite(actual[e][i]) || std::memcmp(&actual[e][i], &expected[e][i], sizeof(float))) {
+                                    std::fprintf(stderr, "expert=%zu token=%zu row=%zu actual=%.9g expected=%.9g\n",
+                                                 e, i / hidden, i % hidden, actual[e][i], expected[e][i]);
+                                    break;
+                                }
+                            return false;
+                        }
+                }
+            }
+        }
     }
     return true;
 }
@@ -117,6 +166,8 @@ int main() {
         if (!check_format(pair.first, pair.second, 64)) return 1;
     // STRATA_KQ256 selects grouped Q4_K/Q5_1/Q8_0 kernels only when their target arithmetic matches.
     if (!check_format(12, 7, 64) || !check_format(12, 8, 64)) return 1;
+    // UD-IQ4_XS-v31: Q5_0 down beside IQ3_XXS / IQ4_XS gate and up matrices.
+    if (!check_format(18, 6, 64) || !check_format(23, 6, 64)) return 1;
     // 0.2 adds Trellis formats and folded expert inputs. Exercise both their
     // production singleton dispatch and every grouped width through the new API.
     for (int gu : {144, 145, 146})

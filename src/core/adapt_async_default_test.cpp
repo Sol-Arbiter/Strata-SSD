@@ -50,6 +50,15 @@ int main() {
     { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!strata::core::adapt_async_self_decides(a)); }
     { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!strata::core::adapt_async_self_decides(a)); }   // --adapt-every 100000 gates
     { AdaptAsyncAuto a = good(); a.arena = false; CHECK(!strata::core::adapt_async_self_decides(a)); }
+    {   // The maintained bounded arena exchanges RAM/GPU blobs: copy-in-only trials break disjoint residency.
+        AdaptAsyncAuto a = good(); a.bounded_hot_ram = true;
+        CHECK(!strata::core::adapt_async_self_decides(a, &why));
+        CHECK(why && std::strstr(why, "hot RAM"));
+        AdaptAsyncSelf s;
+        if (strata::core::adapt_async_self_decides(a)) s.arm();
+        CHECK(feed(s, 512, 20.0, 5.0, 3) == Action::None);
+        CHECK(s.phase() == Phase::Off);
+    }
     { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
     { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
     { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!strata::core::adapt_async_self_decides(a)); }

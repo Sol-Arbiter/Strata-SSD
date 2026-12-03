@@ -7,6 +7,11 @@
 cd "$(dirname "$0")" || exit 1
 # all of it in a function, read before it runs: the git pull below can change this very file
 main() {
+  if [ -f local-maintenance/managed.json ]; then
+    echo "This Strata engine has maintained performance changes. Stage and verify updates before switching builds."
+    echo "Follow local-maintenance/UPDATING.md; this updater has changed nothing."
+    exit 2
+  fi
   if [ -e .git ]; then
     if ! command -v git >/dev/null 2>&1; then
       echo "This folder is a git clone, but git is not installed: install it (sudo apt install git) or run"

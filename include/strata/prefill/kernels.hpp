@@ -108,6 +108,17 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
+/// unify P-CHUNK: the MoE combine in entry batches (Dm holds rows [rb0, rb1) of the layer's entry order); `first` starts
+/// every token's chain at 0.  moe_finish then adds the shared expert.  One batch == moe_combine, bit for bit.
+void moe_accum_batch(const float* Dm, const int32_t* slot, const float* w, float* bo, int64_t T, int32_t rb0, int32_t rb1,
+                     const float* row_sd, bool first, void* stream);
+void moe_finish(const float* shared, const float* sg, float* bo, int64_t T, void* stream);
+/// unify P-CHUNK2: the tiled layout's per-tile q8_1 MMQ rows (each tile quantized as its own `ts`-row matrix: block
+/// (kb, local) at tile_base + kb * ts + local) gathered by token into a batch's `nrows`-row matrix (block (kb, r) at
+/// kb * nrows + r).  The blocks are 16-byte multiples (block_q8_1_mmq: 144 bytes); a row's blocks depend on that row
+/// alone, so the result is the same bytes `quantize` writes from the rows themselves.
+void gather_q8mmq_tiled(const void* xqt, const int32_t* rows, void* xq, int64_t nrows, int64_t nkb, int64_t block_bytes,
+                        int64_t TS, int64_t T, void* stream);
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's

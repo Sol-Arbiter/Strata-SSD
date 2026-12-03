@@ -312,6 +312,19 @@ inline bool off_host_target_locked(const State& s, cpu_set_t& out) {
 }
 }  // namespace detail
 
+/// Explicit per-thread benchmark placement, bounded by the original configured process mask.
+inline bool place_current_thread_on(const std::vector<int>& cpus) {
+    auto& s = detail::state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (cpus.empty()) return false;
+    cpu_set_t target; CPU_ZERO(&target);
+    for (int cpu : cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE || std::find(s.allowed.begin(), s.allowed.end(), cpu) == s.allowed.end()) return false;
+        CPU_SET(cpu, &target);
+    }
+    return sched_setaffinity(0, sizeof target, &target) == 0;
+}
+
 /// Puts the calling thread off the host's core and off the pool workers' CPUs (see off_host_target_locked).  A thread
 /// the host creates inherits the host's single CPU; one that must not share that core (the concurrent prompt read's
 /// thread and its doorbell thread, STRATA_PIPED_CONCURRENT) calls this first.  False when nothing changed.
@@ -416,6 +429,7 @@ inline void pin_current_thread() {}
 inline int restore() { return 0; }
 inline void set_enabled(bool) {}
 inline bool enabled() { return false; }
+inline bool place_current_thread_on(const std::vector<int>&) { return false; }
 inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
 inline int release_host_inheritors() { return 0; }
 inline std::vector<int> plan() { return {}; }

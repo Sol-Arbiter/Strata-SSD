@@ -281,6 +281,10 @@ def run(a) -> int:
             print(f"strata: {message}", file=sys.stderr)
         return code
 
+    if not getattr(a, "check", False) and (Path(__file__).resolve().parents[1] / "local-maintenance" / "managed.json").is_file():
+        return fail("This maintained Strata build requires qualification before updating or rolling back. "
+                    "See local-maintenance/UPDATING.md; use a separate candidate checkout.", 5)
+
     root = Path(a.components_dir) if a.components_dir else default_components_dir(ec)
     try:
         hardware = updater.detect_hardware()

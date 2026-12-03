@@ -23,6 +23,7 @@ struct AdaptAsyncAuto {
     bool serve = false;
     bool adaptive = false;       ///< --adapt-every and --adapt-swaps both above 0
     bool arena = false;          ///< the experts come from the RAM arena (every expert in RAM)
+    bool bounded_hot_ram = false; ///< maintained file-backed hot tier: adaptation exchanges RAM/GPU blobs
     bool multi_gpu = false;      ///< a layer split
     bool pipeline_windows = false;
     bool batch = false;          ///< --batch slots
@@ -46,6 +47,7 @@ inline bool adapt_async_self_decides(const AdaptAsyncAuto& a, const char** why_n
     if (!a.serve) return no("it needs --serve");
     if (!a.adaptive) return no("the adaptive tier is off");
     if (!a.arena) return no("not the expert arena");
+    if (a.bounded_hot_ram) return no("bounded hot RAM requires blocking RAM/GPU exchange");
     if (a.multi_gpu) return no("a layer split");
     if (a.pipeline_windows) return no("--pipeline-windows");
     if (a.batch) return no("--batch slots");

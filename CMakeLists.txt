@@ -2201,6 +2201,8 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_arithmetic_parity src/kernels/cpu/native_arithmetic_parity.cpp)
     target_link_libraries(native_arithmetic_parity PRIVATE strata_kernels_cpu)
     add_test(NAME native_arithmetic_parity COMMAND native_arithmetic_parity)
+    add_test(NAME native_arithmetic_parity_fused_pool COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_POOL_FUSE=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_avx COMMAND ${CMAKE_COMMAND} -E env
              STRATA_FORCE_ISA=avx $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_kq256 COMMAND ${CMAKE_COMMAND} -E env

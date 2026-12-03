@@ -9892,6 +9892,10 @@ def mac_dsv41_setup(a) -> int:
 
 
 def main() -> int:
+    if "--update" in sys.argv[1:] and (Path(__file__).resolve().parent / "local-maintenance" / "managed.json").is_file():
+        print("This Strata engine has maintained performance changes. Follow local-maintenance/UPDATING.md "
+              "to stage and verify an update; no update was performed.")
+        return 2
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()

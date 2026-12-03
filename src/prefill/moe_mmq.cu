@@ -378,6 +378,9 @@ size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (cols / type_blck((int) t)) * type_bytes((int) t);
 }
 
+size_t q8_block_bytes() { return sizeof(block_q8_1_mmq); }
+int64_t q8_kblocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
+
 size_t q8_bytes(int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) pad512(cols) * sizeof(block_q8_1_mmq) / (4 * QK8_1) + 128 * sizeof(block_q8_1_mmq);
 }

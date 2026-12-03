@@ -133,6 +133,22 @@ int main() {
         check(eviction_victim(s4.data(), s4.size(), 4, nullptr, all) == 2, "everything pinned: the oldest pin leaves, never the root");
         check(eviction_victim(s4.data(), s4.size(), 1, nullptr, all) == 0, "a one-slot budget keeps no pin: the oldest leaves");
     }
+    {   // No system root: first 8K periodic point must rotate, retaining the 16K/24K points at cap 2.
+        const uint64_t stamps[] = {1, 2, 3};
+        using strata::program::conv_cache::periodic_victim;
+        check(periodic_victim(stamps, 3, 2, nullptr, nullptr) == 0,
+              "periodic first point rotates; the two later checkpoints survive");
+        check(eviction_victim(stamps, 3, 2) == 1, "a real shared root still survives the same rotation");
+        const bool pins[] = {true, false, false};
+        check(periodic_victim(stamps, 3, 2, nullptr, pins) == 1, "explicit pin at index zero still survives");
+        const bool tail[] = {false, true, true};
+        check(periodic_victim(stamps, 3, 2, tail, nullptr) == 1, "stale tail goes first; newest tail stays");
+        const bool all[] = {true, true, true};
+        check(periodic_victim(stamps, 3, 2, nullptr, all) < 3, "all-pinned fallback remains bounded");
+        const uint64_t mounted[] = {8, 2, 9};
+        check(periodic_victim(mounted, 3, 2, nullptr, nullptr) == 1, "a mounted periodic checkpoint follows LRU");
+        check(periodic_victim(stamps, 3, 1, nullptr, nullptr) == 0, "one-slot retention remains unchanged");
+    }
     {   // #2409: a restore is refused only for a card that must create its copy stream and has no room for it
         constexpr uint64_t need = strata::program::conv_cache::kRestoreFirstUseMib << 20;
         const uint64_t loaded[] = {300ull << 20, 104ull << 20};         // a loaded card: far under --vram-reserve-mib
