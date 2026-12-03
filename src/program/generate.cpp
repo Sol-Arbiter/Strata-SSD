@@ -13967,6 +13967,32 @@ int main(int argc, char** argv) {
                     }
                 }).detach();
         }
+        // Local qualification only: record actual expert identities, never inferred counts.
+        // With no STRATA_DUMP_RES this has no effect on model execution or allocations.
+        auto dump_test_residency = [&](const std::string& suffix) {
+            const char* path = std::getenv("STRATA_DUMP_RES");
+            if (path == nullptr || path[0] == '\0') return true;
+            std::vector<uint8_t> bits((size_t) (g.n_layers * g.n_expert), 0);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const bool ram = srcp == &arena_src
+                        ? (arena_src.uses_read_ring() ? arena_src.ram_resident(l, e) : arena_src.pinned(l, e))
+                        : src.has_resident(l, e);
+                    bits[(size_t) (l * g.n_expert + e)] = (ram ? 1 : 0) | (!host_res.empty() && host_res[(size_t) (l * g.n_expert + e)] >= 0 ? 2 : 0);
+                }
+            }
+            const std::string name = std::string(path) + suffix;
+            std::FILE* file = std::fopen(name.c_str(), "wb");
+            if (file == nullptr) return false;
+            const bool written = std::fwrite(bits.data(), 1, bits.size(), file) == bits.size();
+            const bool closed = std::fclose(file) == 0;
+            return written && closed;
+        };
+        if (!dump_test_residency("")) {
+            std::fprintf(stderr, "strata: cannot write requested test residency map\n");
+            return 1;
+        }
+        int64_t test_residency_request = 0;
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
@@ -16953,6 +16979,9 @@ int main(int argc, char** argv) {
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
                 if (n_parts > 0) res_upload();
+                if (!dump_test_residency(".req" + std::to_string(test_residency_request) + ".restored")) {
+                    e = "cannot write restored test residency map"; return false;
+                }
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
@@ -16967,7 +16996,12 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
-                if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                if (pf_parts.empty()) {   // owned scratch: the placement is unchanged during prefill too
+                    if (!dump_test_residency(".prefill-active." + std::to_string(test_residency_request))) {
+                        e = "cannot write active test residency map"; return false;
+                    }
+                    return true;
+                }
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
@@ -19499,6 +19533,10 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            if (!dump_test_residency(".req" + std::to_string(test_residency_request++))) {
+                std::fprintf(stderr, "strata: cannot write requested request-end residency map\n");
+                return 1;
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

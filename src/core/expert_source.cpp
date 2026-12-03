@@ -7603,6 +7603,14 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
+ArenaExpertSource::BlobStats ArenaExpertSource::take_blob_stats() {
+    BlobStats s = blob_stats_;
+    blob_stats_ = BlobStats{};
+    return s;
+}
+
+// R8: the stats-free core of `read_blob`, safe to call from several staging readers at once.  A tier-resident
+// blob memcpy's out of the locked arena (read-only); anything else is one whole-blob `pread` out of the file.
 int64_t ArenaExpertSource::read_blob_raw(int64_t layer, int64_t expert, void* dst) {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return -1;
     const int64_t idx = layer * n_expert_ + expert;
