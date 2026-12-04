@@ -208,7 +208,7 @@ Strata SSD is a Linux CUDA build of Strata tuned for SSD-backed Qwen3.8-Flash-Ne
 
 **Reference hardware** · RTX 5080 16 GB · Ryzen 9 9900X3D · **64 GB DDR5-6000** · **Samsung 9100 Pro 2 TB PCIe 5.0 NVMe**
 
-Download the [complete Linux bundle](../../releases/latest) and its checksum manifest. The bundle includes the complete patched Strata source and web server, the prebuilt engine and its K-quant library, the CPU vision encoder, the pinned GGUF conversion code and the launcher. The [engine-only patch](qfn/engine.patch) is also available in the release downloads.
+Download the [complete Linux bundle](../../releases/latest) and its checksum manifest. The bundle includes the complete patched Strata source and web server, the prebuilt engine and its K-quant library, the CPU vision encoder, the pinned GGUF conversion code and the launcher. The [engine-only patch](qfn/engine.patch) is also available in the release downloads. The standalone patch repo is [Strata-SSD Patch](https://github.com/Sol-Arbiter/Strata-SSD-Patch).
 
 ### First run
 
@@ -394,7 +394,20 @@ The Qwen3.6 work used **xyehya's `q36-r2`, engine 0.1.48**, pinned at `e073a5200
 
 ### Qwen3.6 at 131,072 context
 
-Measured 4 December 2026 on the reference RTX 5080 system. These runs used the **UD-Q4_K_M** MTP runtime above, with full GPU INT8 KV, MTP depth 2, and its saved general-thinking sampling profile. Both started with a fresh worker, used seed 42, and had Answer Room and the separate reasoning cap off.
+Measured 4 December 2026 on the reference RTX 5080 system, with a fresh worker for each topic.
+
+| Setting | Value used |
+| --- | --- |
+| Model file | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` from Unsloth's Qwen3.6-35B-A3B-MTP-GGUF release |
+| Engine | xyehya `q36-r2`, engine 0.1.48, with 512 MiB of compiled VRAM sizing headroom |
+| Context and KV | 131,072 tokens and full GPU INT8 KV |
+| Prefill | `auto` selected 2,048-token chunks |
+| MTP | Depth 2, sampled mode `q`, and confidence floor 0.50 |
+| Experts | Grouped attention, hybrid zero-copy, 16 pool workers, prefetch 2, 64 decode swaps, and `expert-profile-agent-qwen36-v2.prof` |
+| Other engine settings | Two snapshots, parsed turn splicing, and `STRATA_Q8_PACKED=0` |
+| Sampling | Temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence penalty 1.5, frequency penalty 0, repetition penalty 1.0, and seed 42 |
+| Reasoning | High effort with the XHI template. Answer Room and the separate reasoning cap were off. |
+| Vision | CPU vision configured with 12 threads and a 300-token image cap. Both benchmark requests were text. |
 
 Each request used a **126,968-token prompt** and generated **4,096 tokens** with zero prompt-cache reuse. This fills the 131,072-token context after the engine's eight-token margin. Prefill and decode are native engine rates in tokens per second and exclude model startup.
 
