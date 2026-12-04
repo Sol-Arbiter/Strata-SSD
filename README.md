@@ -1,6 +1,6 @@
 # Upstream Strata README
 
-Original README from Strata 0.2.11 with upstream links preserved. [Original file](https://github.com/Niko1221/Strata/blob/c3b3f5035506f3e966f1b4b7b188aeaabae92f1d/README.md) · [Download and run the maintained engine](#download-and-run-the-complete-package)
+Original README from Strata 0.2.11 with upstream links preserved. [Original file](https://github.com/Niko1221/Strata/blob/c3b3f5035506f3e966f1b4b7b188aeaabae92f1d/README.md) · [Download and run Strata SSD](#download-and-run-the-complete-package)
 
 <p align="center">
   <picture>
@@ -199,9 +199,9 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 ---
 
-# Strata Flash-Next UD-IQ4_XS maintained engine
+# Strata SSD
 
-This release captures the Linux CUDA engine used for the `Qwen3.8-Next-Pro` preset on an RTX 5080 16 GB, Ryzen 9 9900X3D, 64 GB DDR5-6000 and a Samsung 9100 Pro 2 TB PCIe 5.0 NVMe. The selected profile runs Unsloth Dynamic v3.1 UD-IQ4_XS at 262,144 tokens. It keeps 32,768 INT8 KV cells on the GPU, sizes the GPU expert cache automatically, and keeps the Q8_0 per-layer embedding table on SSD.
+Strata SSD is a Linux CUDA build of Strata tuned for SSD-backed Qwen3.8-Flash-Next inference on an RTX 5080 16 GB, Ryzen 9 9900X3D, 64 GB DDR5-6000 and a Samsung 9100 Pro 2 TB PCIe 5.0 NVMe. The selected profile runs Unsloth Dynamic v3.1 UD-IQ4_XS at 262,144 tokens. It keeps 32,768 INT8 KV cells on the GPU, sizes the GPU expert cache automatically, and keeps the Q8_0 per-layer embedding table on SSD.
 
 
 ## Download and run the complete package
@@ -274,7 +274,7 @@ Each closed reference PR shows its part of the engine source delta.
 
 ## Engine changes
 
-| Mechanism | What the maintained engine does |
+| Mechanism | What Strata SSD does |
 | --- | --- |
 | Bounded hot expert tier | Keeps a **41.5 GiB** packed, page-locked hot tier, including **39.5 GiB** of exact-size LRU. The balance seeds static hot placement from the expert profile. Cold weights stay in the file-backed arena on NVMe. |
 | GPU expert cache | Sizes slots automatically per layer and accounts for mixed expert formats. The GPU starts with the highest-ranked complement, keeping the GPU and hot RAM tiers disjoint. A sizing reserve of **832 MiB** is applied before expert placement. |
@@ -304,7 +304,36 @@ Set Answer Room and the reasoning cap in the server JSON.
 
 All local results below were recorded on the RTX 5080 / Ryzen 9 9900X3D system with 64 GB DDR5-6000 and a Samsung 9100 Pro PCIe 5.0 NVMe SSD. Prefill and decode rates are tokens per second from the corresponding engine phase.
 
-### Installed engine versus packaged fork, 4 December 2026
+### Stock Strata versus Strata SSD
+
+Measured 4 December 2026 on the reference hardware above using Qwen3.8-Flash-Next Unsloth Dynamic v3.1 UD-IQ4_XS. Stock used the unpatched Strata 0.2.11 source at the pinned upstream commit. Strata SSD used the patched 0.2.11 engine from this fork.
+
+Strata SSD decoded faster in all 14 pairs. The median paired decode gain was **27.4%**, with gains from 18.2% to 50.6%. The median paired prefill gain was **19.3%**, with faster prefill in 13 of 14 pairs. Prefill was 17.0% slower on the 16,384-token fiction prompt.
+
+Each engine started fresh for each timed request. Both engines received the same prompt within each pair and generated exactly **4,096 tokens** with zero prompt-cache reuse. Rates are engine-reported tokens per second and exclude model startup. The longest prompt used 258,040 tokens, leaving room for the output and eight context positions.
+
+| Prompt tokens | Topic | Stock decode | Strata SSD decode | Stock prefill | Strata SSD prefill |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | JSON | 52.0 | 78.3 | 1,100.4 | 1,329.3 |
+| 4,096 | Creative fiction | 49.0 | 62.8 | 1,204.2 | 1,482.0 |
+| 8,192 | JSON | 57.8 | 78.6 | 1,826.4 | 2,330.9 |
+| 8,192 | Creative fiction | 50.2 | 63.9 | 1,790.6 | 2,121.1 |
+| 16,384 | JSON | 61.0 | 73.6 | 2,336.4 | 2,999.2 |
+| 16,384 | Creative fiction | 51.3 | 65.0 | 2,257.0 | 1,872.5 |
+| 32,768 | JSON | 58.6 | 75.3 | 2,762.9 | 3,190.3 |
+| 32,768 | Creative fiction | 52.8 | 65.8 | 2,752.4 | 3,362.4 |
+| 65,536 | JSON | 59.7 | 74.8 | 3,044.7 | 3,611.6 |
+| 65,536 | Creative fiction | 48.3 | 65.4 | 2,992.8 | 3,551.6 |
+| 131,072 | JSON | 57.8 | 68.3 | 3,046.6 | 3,651.2 |
+| 131,072 | Creative fiction | 49.4 | 63.0 | 2,923.7 | 3,647.2 |
+| 258,040 | JSON | 58.0 | 74.5 | 2,972.6 | 3,469.5 |
+| 258,040 | Creative fiction | 50.1 | 62.0 | 3,005.5 | 3,479.8 |
+
+Both used SSD-backed experts, the same model weights, direct Q8_0 PLE reads, Q2 MTP at spec 4 with a 0.70 confidence floor, a 262,144-token context, 32,768 GPU-resident INT8 KV cells, and an 832 MiB VRAM reserve. Both requested 41.5 GiB of expert RAM and inherited a 48 GiB memory-lock limit. Tail skipping, Answer Room and the separate reasoning cap were off.
+
+With the same requested `auto:32768` prefill setting, stock pinned **39.56–41.50 GiB** of expert RAM and selected **15,360-token** chunks. Strata SSD pinned **41.47 GiB** and selected **32,768-token** chunks. The timings measure the combined effect of the engine changes and the resulting placement on this hardware.
+
+### Installed engine versus packaged Strata SSD, 4 December 2026
 
 With identical model assets, engine options, CPU vision inputs and sampling, both builds produced identical answer text for the deterministic canary, a 10,607-token prompt followed by 256 output tokens, and the CPU vision shape fixture. The launcher resolved the full saved preset first. The inference tests requested the same reduced 1.5 GiB hot-RAM and 1.25 GiB LRU budgets on both engines because the test environment could not raise its memory-lock limit.
 
@@ -340,9 +369,9 @@ The fork decoded faster at all three targets and took longer to prefill. These w
 | Maintained 0.2.2 → 0.2.4 qualification | **540.7 → 555.6** prefill and **43.4 → 42.6** decode. | One 16,123-input, 4,096-output greedy pair with identical token IDs and matched expert identities. |
 | Q8 PLE and v3.1 integration | Real direct/mmap PLE rows matched bit for bit. **26** selected CUDA quant checks passed. The real model used **2,048-token tiles** with direct refill, then passed generation, CPU vision and recovery checks. | Functional and numerical qualification. There is no isolated throughput measurement for the Q8 table or the required Q5_0 build flag. |
 
-The maintained 0.2.11 pool was also checked with **11,667,456 finite bitwise comparisons per fusion mode**. The production validation observed startup paging and as little as **219 MiB** free VRAM in one sampled run. Reserve and hot-tier sizes are placement inputs, so free memory depends on the rest of the system.
+The maintained 0.2.11 pool was also checked with **11,667,456 finite bitwise comparisons per fusion mode**. Strata SSD qualification observed startup paging and as little as **219 MiB** free VRAM in one sampled run. Reserve and hot-tier sizes are placement inputs, so free memory depends on the rest of the system.
 
-### Production v3.1 and Basalt
+### Strata SSD v3.1 versus Basalt 0.5.7
 
 November 28, 2026. Strata 0.2.11 and Basalt 0.5.7 used the same UD-IQ4_XS v3.1 weights, Q8 PLE, Q2 MTP, 262,144 context, and matching input/output counts. Every request generated 768 tokens with zero prompt-cache reuse. Each row is the median of two requests per engine.
 
