@@ -221,7 +221,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-The engine page-locks its expert tier. If the soft memlock limit is below 48 GiB, run the following in the shell that will launch Strata. This temporarily changes only that shell's limit and its children's inherited limit.
+The reference desktop’s daily launcher grants Strata `CAP_IPC_LOCK`, so it can lock the **41.5 GiB** expert RAM tier with the shell’s normal **2.048 GiB** `RLIMIT_MEMLOCK`. The matched benchmark gave both engines a temporary **48 GiB** process limit. To use that same limit with the bundle, run this in the shell that will launch Strata. The limit applies to that shell and the processes it starts.
 
 ```sh
 sudo prlimit --pid "$$" --memlock=51539607552:51539607552
@@ -332,6 +332,12 @@ Each engine started fresh for each timed request. Both engines received the same
 Both used SSD-backed experts, the same model weights, direct Q8_0 PLE reads, Q2 MTP at spec 4 with a 0.70 confidence floor, a 262,144-token context, 32,768 GPU-resident INT8 KV cells, and an 832 MiB VRAM reserve. Both requested 41.5 GiB of expert RAM and inherited a 48 GiB memory-lock limit. Tail skipping, Answer Room and the separate reasoning cap were off.
 
 With the same requested `auto:32768` prefill setting, stock pinned **39.56–41.50 GiB** of expert RAM and selected **15,360-token** chunks. Strata SSD pinned **41.47 GiB** and selected **32,768-token** chunks. The timings measure the combined effect of the engine changes and the resulting placement on this hardware.
+
+### Everyday Strata SSD performance
+
+With the everyday Qwen3.8-Flash-Next UD-IQ4_XS inference settings, the patched engine measured **1,329.3–3,651.2 tok/s prefill** (median **3,276.4**) and **62.0–78.6 tok/s decode** (median **67.0**) across the 14 fresh-engine benchmark requests.
+
+In a separate Web UI check on 6 November 2026, the installed engine decoded at **58.0 tok/s** on the first response after reload (181 generated tokens), **81.7 tok/s** on a repeat (1,024 tokens), and **78.5 tok/s** in a subsequent fresh chat (259 tokens).
 
 ### Installed engine versus packaged Strata SSD, 4 December 2026
 
