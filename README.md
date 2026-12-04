@@ -257,20 +257,20 @@ The model and projector files are downloaded from their pinned publishers under 
 
 Each closed reference PR shows its part of the engine source delta.
 
-- [Bound the file-backed expert RAM arena](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/1)
-- [Cache hot experts in exact-size LRU slots](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/2)
-- [Size per-layer GPU expert slots and select the RAM complement](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/3)
-- [Expose per-slice PCIe aliases for registered hot experts](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/4)
-- [Park SSD expert readers and skip resident blobs](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/5)
-- [Refill lent prefill slots with parallel direct I/O](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/6)
-- [Exchange RAM and GPU experts with blocking ADAPT3](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/7)
-- [Fuse CPU expert work by per-expert readiness](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/8)
-- [Bound prefill scratch with inner tiles](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/9)
-- [Reserve checkpoint residency for a genuine root](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/10)
-- [Capture real expert identities during qualification](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/11)
-- [Place prefill staging threads at startup](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/12)
-- [Accept a separate table-only Q8 PLE shard](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/13)
-- [Protect the maintained engine from automatic replacement](https://github.com/Sol-Arbiter/strata-qfn-iq4-xs-fork/pull/14)
+- [Bound the file-backed expert RAM arena](https://github.com/Sol-Arbiter/Strata-SSD/pull/1)
+- [Cache hot experts in exact-size LRU slots](https://github.com/Sol-Arbiter/Strata-SSD/pull/2)
+- [Size per-layer GPU expert slots and select the RAM complement](https://github.com/Sol-Arbiter/Strata-SSD/pull/3)
+- [Expose per-slice PCIe aliases for registered hot experts](https://github.com/Sol-Arbiter/Strata-SSD/pull/4)
+- [Park SSD expert readers and skip resident blobs](https://github.com/Sol-Arbiter/Strata-SSD/pull/5)
+- [Refill lent prefill slots with parallel direct I/O](https://github.com/Sol-Arbiter/Strata-SSD/pull/6)
+- [Exchange RAM and GPU experts with blocking ADAPT3](https://github.com/Sol-Arbiter/Strata-SSD/pull/7)
+- [Fuse CPU expert work by per-expert readiness](https://github.com/Sol-Arbiter/Strata-SSD/pull/8)
+- [Bound prefill scratch with inner tiles](https://github.com/Sol-Arbiter/Strata-SSD/pull/9)
+- [Reserve checkpoint residency for a genuine root](https://github.com/Sol-Arbiter/Strata-SSD/pull/10)
+- [Capture real expert identities during qualification](https://github.com/Sol-Arbiter/Strata-SSD/pull/11)
+- [Place prefill staging threads at startup](https://github.com/Sol-Arbiter/Strata-SSD/pull/12)
+- [Accept a separate table-only Q8 PLE shard](https://github.com/Sol-Arbiter/Strata-SSD/pull/13)
+- [Protect the maintained engine from automatic replacement](https://github.com/Sol-Arbiter/Strata-SSD/pull/14)
 
 ## Engine changes
 
@@ -392,16 +392,16 @@ The Qwen3.6 work used **xyehya's `q36-r2`, engine 0.1.48**, pinned at `e073a5200
 - **Local deployment changes.** Corrected hybrid slot-budget adjustment and compiled in **512 MiB** of GPU sizing headroom. Added CPU vision and selected-token raw logits through a prompt-only scoring API. Added HTTP `100 Continue` handling for routed request bodies. A controlled 1,024-byte request dropped from **1,006.64 ms to 5.25 ms** after the handshake fix. That is request overhead.
 - **Earlier optimisation experiments.** Tested INT8 KV, prompt-staging reuse, mapped expert RAM offload, layer-aware slot sizing, global adaptation and prompt scratch release. Fixed a repetition problem when a PCIe fallback read a 257-wide routing row as 256-wide. Full GPU KV was selected for the routed setup.
 
-An October 23 isolated benchmark of the earlier **UD-Q4_K_XL** prototype completed 32 requests across four baseline/combined/combined/baseline starts. Both arms allocated 131,072 context. The baseline used FP32 KV and 1.5 GiB expert/staging, and the combined build used full-context INT8 KV and a 4.75 GiB expert arena.
+### Qwen3.6 at 131,072 context
 
-| Median rate | Baseline | Combined |
-| --- | ---: | ---: |
-| 4K prefill | 1,412.40 | 1,333.15 |
-| 4K decode | 74.89 | 80.50 |
-| 32K prefill | 1,484.99 | 1,474.24 |
-| 32K decode | 50.26 | 65.61 |
+Measured 4 December 2026 on the reference RTX 5080 system. These runs used the **UD-Q4_K_M** MTP runtime above, with full GPU INT8 KV, MTP depth 2, and its saved general-thinking sampling profile. Both started with a fresh worker, used seed 42, and had Answer Room and the separate reasoning cap off.
 
-This measures the combined prototype settings, with changed precision and expert placement. The deployed `q36-r2` **UD-Q4_K_M** has a different source and quant.
+Each request used a **126,968-token prompt** and generated **4,096 tokens** with zero prompt-cache reuse. This fills the 131,072-token context after the engine's eight-token margin. Prefill and decode are native engine rates in tokens per second and exclude model startup.
+
+| Topic | Prompt tokens | Generated tokens | Prefill | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| JSON | 126,968 | 4,096 | 3,696.2 | 175.1 |
+| Creative fiction | 126,968 | 4,096 | 3,685.1 | 145.9 |
 
 ## Build and reproduce from source
 
